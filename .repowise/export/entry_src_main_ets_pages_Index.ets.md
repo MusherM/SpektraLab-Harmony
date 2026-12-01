@@ -4,7 +4,7 @@
 
 ## 概览
 
-`Index.ets` 从本仓库导入了 29 个文件。 其中 17 个位于 `entry/src/main/ets/common`。 该文件 属于 Application 层，并被其他层导入。
+`Index.ets` 从本仓库导入了 29 个文件。 其中 17 个位于 `entry/src/main/ets/common`。 该文件 属于 版本发布记录 层，并被其他层导入。
 
 ## 公共 API
 
@@ -60,14 +60,14 @@ _以及另外 4 项。_
 
 ## 变更历史
 
-历史共有 13 次提交，近 90 天有 13 次。 最近一次提交于 2026-11-25。 **Musher** 为主要维护者，占提交数的 92%。 该文件是本仓库的变更热点之一。
+历史共有 14 次提交，近 90 天有 14 次。 最近一次提交于 2026-12-01。 **Musher** 为主要维护者，占提交数的 93%。 该文件是本仓库的变更热点之一。
 
 ## 共同变更
 
 与本文件常在同一提交中一并修改、但彼此没有直接导入关系的文件。
 
-- `entry/src/main/ets/common/ReleaseNotes.ets`: 共同提交 7 次 (最近一次共同修改于 2026-11-25)
-- `native/editor_module.cpp`: 共同提交 6 次 (最近一次共同修改于 2026-11-25)
+- `entry/src/main/ets/common/ReleaseNotes.ets`: 共同提交 8 次 (最近一次共同修改于 2026-12-01)
+- `native/editor_module.cpp`: 共同提交 7 次 (最近一次共同修改于 2026-12-01)
 - `native/raw_decode.cpp`: 共同提交 4 次 (最近一次共同修改于 2026-11-25)
-- `entry/src/main/ets/entryability/EntryAbility.ets`: 共同提交 4 次 (最近一次共同修改于 2026-11-25)
+- `entry/src/main/ets/entryability/EntryAbility.ets`: 共同提交 5 次 (最近一次共同修改于 2026-12-01)
 - `entry/src/main/ets/pages/Settings.ets`: 共同提交 4 次 (最近一次共同修改于 2026-11-25)
