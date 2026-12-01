@@ -30,6 +30,8 @@ function resolveReleaseNoteMedia(name?: string): Resource | undefined {
       return $r('app.media.release_note_05_quality');
     case 'release_note_06_batch':
       return $r('app.media.release_note_06_batch');
+    case 'release_note_07_tone':
+      return $r('app.media.release_note_07_tone');
     default:
       return undefined;
   }

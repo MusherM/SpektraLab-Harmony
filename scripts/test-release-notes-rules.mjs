@@ -114,6 +114,7 @@ function assertMediaExists(name) {
 if (RELEASE_NOTES_DOC.coverImage) {
   assertMediaExists(RELEASE_NOTES_DOC.coverImage);
 }
+const appUpdatesSource = readFileSync(new URL('../entry/src/main/ets/pages/AppUpdates.ets', import.meta.url), 'utf8');
 for (const section of RELEASE_NOTES_DOC.sections) {
   assert.ok(typeof section.id === 'string' && section.id.length > 0);
   assert.ok(!seenIds.has(section.id), `Duplicate release note section id: ${section.id}`);
@@ -124,6 +125,8 @@ for (const section of RELEASE_NOTES_DOC.sections) {
   assert.ok(hasBody, `Release note section ${section.id} must have summary or bullets`);
   if (section.image) {
     assertMediaExists(section.image);
+    assert.ok(appUpdatesSource.includes(`case '${section.image}':`),
+      `Missing resolveReleaseNoteMedia case for ${section.image} in AppUpdates.ets`);
     assert.ok(section.imageRatio === undefined || (Number.isFinite(section.imageRatio) && section.imageRatio > 0));
   }
 }

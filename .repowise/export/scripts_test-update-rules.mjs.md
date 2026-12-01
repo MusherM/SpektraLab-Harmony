@@ -4,7 +4,7 @@
 
 ## 概览
 
-`test-update-rules.mjs` 导入了 `entry/src/main/ets/common/ReleaseNotes.ets` 和 `entry/src/main/ets/common/UpdateRules.ets`。 该文件 属于 Docs & Tooling 层，是该层的入口点。
+`test-update-rules.mjs` 导入了 `entry/src/main/ets/common/ReleaseNotes.ets` 和 `entry/src/main/ets/common/UpdateRules.ets`。 该文件 属于 构建与测试脚本 层，是该层的入口点。
 
 ## 依赖
 
@@ -12,4 +12,13 @@
 
 ## 变更历史
 
-历史共有 1 次提交，近 90 天有 1 次。 最近一次提交于 2026-11-18。 **Musher** 编写了当前 100% 的代码行（占提交数的 100%）。
+历史共有 2 次提交，近 90 天有 2 次。 最近一次提交于 2026-12-01。 **Musher** 编写了当前 100% 的代码行（占提交数的 100%）。
+
+## 共同变更
+
+与本文件常在同一提交中一并修改、但彼此没有直接导入关系的文件。
+
+- `entry/src/main/ets/common/AppUpdateService.ets`: 共同提交 2 次 (最近一次共同修改于 2026-12-01)
+- `entry/src/main/ets/entryability/EntryAbility.ets`: 共同提交 2 次 (最近一次共同修改于 2026-12-01)
+- `entry/src/main/ets/pages/AppUpdates.ets`: 共同提交 2 次 (最近一次共同修改于 2026-12-01)
+- `entry/src/main/ets/pages/Index.ets`: 共同提交 2 次 (最近一次共同修改于 2026-12-01)

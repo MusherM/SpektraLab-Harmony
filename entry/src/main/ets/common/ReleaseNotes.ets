@@ -20,7 +20,7 @@ export interface ReleaseNotesDocument {
   entryButtonLabel: string;
 }
 
-// 全部界面文案、章节正文、图注与按钮文字均严格采用文案任务 T-17（g-spektralab#123）修订定稿内容。
+// 全部界面文案、章节正文、图注与按钮文字均严格采用文案任务 T-17（g-spektralab#123）及 2.1.0 发版文案（g-spektralab#311）定稿内容。
 export const RELEASE_NOTES_DOC: ReleaseNotesDocument = {
   versionLabel: '从 0.1.0 至今 · 暗房演进记录',
   title: '更新日志',
@@ -74,12 +74,21 @@ export const RELEASE_NOTES_DOC: ReleaseNotesDocument = {
     },
     {
       id: 'batch',
-      badge: '本次更新',
+      badge: '2.1 本次更新',
       title: '多图胶片条与印样总览',
-      summary: '本次更新支持一次导入最多 20 张照片，在胶片条切换照片时复用已解码预览。支持「单张 / 整组」切换（整组同步材料、边框与暗房效果，曝光与裁切独立），也可将单张设置按项「应用至同组」，或在「印样总览」中批量导出。',
+      summary: '支持一次导入最多 20 张照片，后台按浏览方向提前预渲染相邻画面，翻片切换无需等待。支持「单张 / 整组」切换（整组同步材料、调色、边框与暗房效果，曝光与裁切独立），也可将单张配方按项「应用至同组」，或在「印样总览」中批量导出。',
       image: 'release_note_06_batch',
       imageRatio: 960 / 1226,
-      imageCaption: '胶片条快速切图，支持「单张 / 整组」调整与印样总览批量导出'
+      imageCaption: '胶片条顺畅切图，支持「单张 / 整组」调整与印样总览批量导出'
+    },
+    {
+      id: 'tone',
+      badge: '2.1 本次更新',
+      title: '色温、对比度与饱和度调色',
+      summary: '「调整」栏新增「色温」「对比度」「饱和度」三项独立滑条，支持实时预览与单滑条一键复位。既可在胶片与相纸冲印基础上微调冷暖与反差，也可单独调整原图，并支持整组同步与按项「应用至同组」。',
+      image: 'release_note_07_tone',
+      imageRatio: 960 / 1398,
+      imageCaption: '「调整」栏新增色温、对比度与饱和度滑条，支持独立复位与整组同步'
     }
   ],
   confirmLabel: '知道了',
