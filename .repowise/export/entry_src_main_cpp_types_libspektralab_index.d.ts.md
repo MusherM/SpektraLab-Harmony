@@ -6,7 +6,7 @@
 
 `index.d.ts` 定义了 `RawFrame`, `render`, `decodeRaw` 和 其余 7 项。 该文件 被 `entry/src/main/ets/pages/Index.ets` 导入。
 
-该文件 属于 原生接口类型 层，并被其他层导入。
+该文件 属于 原生接口声明 层，并被其他层导入。
 
 ## 公共 API
 

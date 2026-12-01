@@ -6,7 +6,7 @@
 
 `FormatPhotoPicker.ets` 定义了 `FormatPhotoPicker`。 该文件 被 `entry/src/main/ets/pages/Index.ets` 导入。
 
-该文件 导入了 `entry/src/main/ets/common/AppLog.ets`, `entry/src/main/ets/common/BatchRules.ets` 和 `entry/src/main/ets/common/EditorTheme.ets`。 该文件 属于 版本发布记录 层。
+该文件 导入了 `entry/src/main/ets/common/AppLog.ets`, `entry/src/main/ets/common/BatchRules.ets` 和 `entry/src/main/ets/common/EditorTheme.ets`。 该文件 属于 版本发布与应用 层。
 
 ## 公共 API
 
