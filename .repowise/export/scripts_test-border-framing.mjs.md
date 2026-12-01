@@ -4,7 +4,7 @@
 
 ## 概览
 
-`test-border-framing.mjs` 导入了 `entry/src/main/ets/common/BorderFraming.ets`。 该文件 属于 构建与测试脚本 层，是该层的入口点。
+`test-border-framing.mjs` 导入了 `entry/src/main/ets/common/BorderFraming.ets`。 该文件 属于 构建测试脚本 层，是该层的入口点。
 
 ## 依赖
 

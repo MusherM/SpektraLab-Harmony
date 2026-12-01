@@ -6,7 +6,7 @@
 
 `EntryAbility.ets` 定义了 `EntryAbility`。
 
-该文件 导入了 `entry/src/main/ets/common/AppLog.ets` 和 `entry/src/main/ets/common/ExportQuality.ets`。 该文件 属于 版本发布与应用 层，并被其他层导入。 该文件 是一个入口点。
+该文件 导入了 `entry/src/main/ets/common/AppLog.ets` 和 `entry/src/main/ets/common/ExportQuality.ets`。 该文件 属于 版本发布资料 层，并被其他层导入。 该文件 是一个入口点。
 
 ## 公共 API
 

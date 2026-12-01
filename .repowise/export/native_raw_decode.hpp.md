@@ -6,7 +6,7 @@
 
 `raw_decode.hpp` 定义了 `DecodeOptions`, `decode`, `decode` 和 其余 3 项。 该文件 被 `native/editor_module.cpp`, `native/raw_decode.cpp` 和 `scripts/test-raw-worker.cpp` 导入。
 
-该文件 导入了 `native/raw_decode.cpp`。 该文件 属于 发布记录与应用 层，并被其他层导入。
+该文件 导入了 `native/raw_decode.cpp`。 该文件 属于 版本发布资料 层，并被其他层导入。
 
 ## 公共 API
 

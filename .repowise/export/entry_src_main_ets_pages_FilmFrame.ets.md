@@ -6,7 +6,7 @@
 
 `FilmFrame.ets` 定义了 `framePrint`。 该文件 被 `entry/src/main/ets/pages/FrameBorders.ets` 导入。
 
-该文件 属于 发布记录与应用 层。
+该文件 属于 版本发布资料 层。
 
 ## 公共 API
 

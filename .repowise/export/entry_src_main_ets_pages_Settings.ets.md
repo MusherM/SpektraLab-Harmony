@@ -4,7 +4,7 @@
 
 ## 概览
 
-`Settings.ets` 导入了 `entry/src/main/ets/common/ExportQuality.ets`, `entry/src/main/ets/common/InteractionRules.ets` 和 `entry/src/main/ets/pages/AppUpdates.ets`。 该文件 属于 版本发布记录 层，并被其他层导入。
+`Settings.ets` 导入了 `entry/src/main/ets/common/ExportQuality.ets`, `entry/src/main/ets/common/InteractionRules.ets` 和 `entry/src/main/ets/pages/AppUpdates.ets`。 该文件 属于 版本发布资料 层，并被其他层导入。
 
 ## 公共 API
 
@@ -20,7 +20,7 @@
 
 ## 变更历史
 
-历史共有 5 次提交，近 90 天有 5 次。 最近一次提交于 2026-11-25。 **MusherM** 编写了当前 54% 的代码行（占提交数的 20%）。 该文件是本仓库的变更热点之一。
+历史共有 5 次提交，近 90 天有 5 次。 最近一次提交于 2026-11-25。 **MusherM** 编写了当前 54% 的代码行（占提交数的 20%）。
 
 ## 共同变更
 

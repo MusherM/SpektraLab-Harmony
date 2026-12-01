@@ -6,7 +6,7 @@
 
 `raw_decode.cpp` 定义了 `decode`, `decode`, `decode_buffer` 和 其余 2 项。 该文件 被 `native/raw_decode.hpp` 导入。
 
-该文件 导入了 `native/raw_decode.hpp`。 该文件 属于 发布记录与应用 层。
+该文件 导入了 `native/raw_decode.hpp`。 该文件 属于 版本发布资料 层。
 
 ## 公共 API
 

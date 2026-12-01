@@ -4,7 +4,7 @@
 
 ## 概览
 
-`Feedback.ets` 导入了 `entry/src/main/ets/common/AppLog.ets`。 该文件 属于 发布记录与应用 层，并被其他层导入。
+`Feedback.ets` 导入了 `entry/src/main/ets/common/AppLog.ets`。 该文件 属于 版本发布资料 层，并被其他层导入。
 
 ## 公共 API
 
