@@ -65,6 +65,37 @@ export function canOpenUpdatePrompt(
   return true;
 }
 
+export function resolveDefaultReleaseNoteVersionId(versionIds: string[]): string {
+  for (let i = 0; i < versionIds.length; i++) {
+    const id = versionIds[i];
+    if (typeof id === 'string' && id.length > 0) {
+      return id;
+    }
+  }
+  return '';
+}
+
+export function resolveSelectedReleaseNoteVersionId(requestedId: string, versionIds: string[]): string {
+  if (typeof requestedId === 'string' && requestedId.length > 0 && versionIds.includes(requestedId)) {
+    return requestedId;
+  }
+  return resolveDefaultReleaseNoteVersionId(versionIds);
+}
+
+export function filterReleaseNoteSectionIds(sectionIdsByVersion: string[], allSectionIds: string[]): string[] {
+  const validSet = new Set<string>(allSectionIds);
+  const seen = new Set<string>();
+  const matched: string[] = [];
+  for (let i = 0; i < sectionIdsByVersion.length; i++) {
+    const id = sectionIdsByVersion[i];
+    if (validSet.has(id) && !seen.has(id)) {
+      seen.add(id);
+      matched.push(id);
+    }
+  }
+  return matched.length > 0 ? matched : allSectionIds.slice();
+}
+
 export function computeReleaseNotesLayout(
   windowWidthVp: number,
   windowHeightVp: number,
@@ -86,7 +117,7 @@ export function computeReleaseNotesLayout(
   const availableHeight = Math.max(280, safeHeight - safeTop - safeBottom - VERTICAL_MARGIN_VP);
   const compact = availableHeight < 560;
   const maxDialogHeightVp = Math.round(Math.min(MAX_DIALOG_HEIGHT_VP, availableHeight * (compact ? 0.92 : 0.86)));
-  const chromeHeight = compact ? 156 : 194;
+  const chromeHeight = compact ? 196 : 242;
   const scrollMaxHeightVp = Math.round(Math.max(MIN_SCROLL_HEIGHT_VP, maxDialogHeightVp - chromeHeight));
 
   return {

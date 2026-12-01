@@ -7,12 +7,16 @@ import {
   hasReleaseNotesContent,
   RELEASE_NOTES_DOC,
   ReleaseNotesDocument,
-  ReleaseNoteSection
+  ReleaseNoteSection,
+  ReleaseNoteVersionTab
 } from '../common/ReleaseNotes';
 import {
   canOpenUpdatePrompt,
   computeReleaseNotesLayout,
+  filterReleaseNoteSectionIds,
   ReleaseNotesLayout,
+  resolveDefaultReleaseNoteVersionId,
+  resolveSelectedReleaseNoteVersionId,
   resolveStartupUpdateAction
 } from '../common/ReleaseNotesRules';
 
@@ -30,6 +34,8 @@ function resolveReleaseNoteMedia(name?: string): Resource | undefined {
       return $r('app.media.release_note_05_quality');
     case 'release_note_06_batch':
       return $r('app.media.release_note_06_batch');
+    case 'release_note_07_tone':
+      return $r('app.media.release_note_07_tone');
     default:
       return undefined;
   }
@@ -83,6 +89,43 @@ struct ReleaseNotesDialog {
   @StorageProp('darkroomLeft') private leftInset: number = 0;
   @StorageProp('darkroomRight') private rightInset: number = 0;
   private readonly doc: ReleaseNotesDocument = RELEASE_NOTES_DOC;
+  private readonly contentScroller: Scroller = new Scroller();
+  @State private selectedVersionId: string = resolveDefaultReleaseNoteVersionId(
+    RELEASE_NOTES_DOC.versions.map((item: ReleaseNoteVersionTab) => item.id)
+  );
+
+  private activeVersionId(): string {
+    return resolveSelectedReleaseNoteVersionId(
+      this.selectedVersionId,
+      this.doc.versions.map((item: ReleaseNoteVersionTab) => item.id)
+    );
+  }
+
+  private visibleSections(): ReleaseNoteSection[] {
+    const activeId = this.activeVersionId();
+    const tab = this.doc.versions.find((item: ReleaseNoteVersionTab) => item.id === activeId);
+    const allIds = this.doc.sections.map((section: ReleaseNoteSection) => section.id);
+    const matchedIds = filterReleaseNoteSectionIds(tab ? tab.sectionIds : [], allIds);
+    const result: ReleaseNoteSection[] = [];
+    for (let i = 0; i < matchedIds.length; i++) {
+      const target = this.doc.sections.find((section: ReleaseNoteSection) => section.id === matchedIds[i]);
+      if (target) {
+        result.push(target);
+      }
+    }
+    return result;
+  }
+
+  private selectVersion(versionId: string): void {
+    const nextId = resolveSelectedReleaseNoteVersionId(
+      versionId,
+      this.doc.versions.map((item: ReleaseNoteVersionTab) => item.id)
+    );
+    if (nextId !== this.selectedVersionId) {
+      this.selectedVersionId = nextId;
+    }
+    this.contentScroller.scrollEdge(Edge.Top);
+  }
 
   private layoutMetrics(): ReleaseNotesLayout {
     const ui = this.getUIContext();
@@ -239,21 +282,55 @@ struct ReleaseNotesDialog {
           .fontColor('#F2ECE5')
           .width('100%')
           .id('release-notes-title')
+
+        if (this.doc.versions.length > 0) {
+          Scroll() {
+            Row({space: 8}) {
+              ForEach(this.doc.versions, (tab: ReleaseNoteVersionTab) => {
+                Button(tab.version, {type: ButtonType.Normal})
+                  .height(this.layoutMetrics().compact ? 30 : 34)
+                  .padding({left: 13, right: 13})
+                  .borderRadius(99)
+                  .fontSize(this.layoutMetrics().compact ? 12 : 13)
+                  .fontWeight(this.activeVersionId() === tab.id ? FontWeight.Medium : FontWeight.Regular)
+                  .backgroundColor(this.activeVersionId() === tab.id ? '#EFBD70' : '#2B2A2D')
+                  .fontColor(this.activeVersionId() === tab.id ? '#32271D' : '#CBC4BA')
+                  .border({
+                    width: 0.5,
+                    color: this.activeVersionId() === tab.id ? '#EFBD70' : '#46413B',
+                    radius: 99
+                  })
+                  .id('release-notes-version-' + tab.id)
+                  .onClick(() => {
+                    this.selectVersion(tab.id);
+                  })
+              }, (tab: ReleaseNoteVersionTab) => tab.id)
+            }
+            .padding({top: 2, bottom: 2})
+          }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .width('100%')
+          .margin({top: this.layoutMetrics().compact ? 4 : 6})
+          .id('release-notes-version-bar')
+        }
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
       .padding({
         left: 20,
         right: 20,
-        top: this.layoutMetrics().compact ? 16 : 20,
-        bottom: this.layoutMetrics().compact ? 12 : 14
+        top: this.layoutMetrics().compact ? 14 : 18,
+        bottom: this.layoutMetrics().compact ? 10 : 12
       })
 
       Divider().color('#3B393D').strokeWidth(0.5)
 
-      Scroll() {
+      Scroll(this.contentScroller) {
         Column({space: 20}) {
-          if (this.doc.lead) {
+          if (this.doc.lead && this.activeVersionId() === resolveDefaultReleaseNoteVersionId(
+            this.doc.versions.map((item: ReleaseNoteVersionTab) => item.id)
+          )) {
             Text(this.doc.lead)
               .fontSize(14)
               .lineHeight(22)
@@ -262,9 +339,9 @@ struct ReleaseNotesDialog {
               .id('release-notes-lead')
           }
 
-          ForEach(this.doc.sections, (section: ReleaseNoteSection, index: number) => {
-            this.sectionItem(section, index, this.doc.sections.length, this.layoutMetrics().compact)
-          }, (section: ReleaseNoteSection) => section.id)
+          ForEach(this.visibleSections(), (section: ReleaseNoteSection, index: number) => {
+            this.sectionItem(section, index, this.visibleSections().length, this.layoutMetrics().compact)
+          }, (section: ReleaseNoteSection) => this.activeVersionId() + '-' + section.id)
         }
         .width('100%')
         .alignItems(HorizontalAlign.Start)

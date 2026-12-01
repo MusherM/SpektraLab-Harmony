@@ -4,7 +4,7 @@
 
 ## 概览
 
-`Settings.ets` 导入了 `entry/src/main/ets/common/ExportQuality.ets`, `entry/src/main/ets/common/InteractionRules.ets` 和 `entry/src/main/ets/pages/AppUpdates.ets`。 该文件 属于 Application 层，并被其他层导入。
+`Settings.ets` 导入了 `entry/src/main/ets/common/ExportQuality.ets`, `entry/src/main/ets/common/InteractionRules.ets` 和 `entry/src/main/ets/pages/AppUpdates.ets`。 该文件 属于 发布记录 层，并被其他层导入。
 
 ## 公共 API
 

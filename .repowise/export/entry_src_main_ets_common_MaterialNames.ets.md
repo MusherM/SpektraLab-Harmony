@@ -6,7 +6,7 @@
 
 `MaterialNames.ets` 定义了 `MaterialName`, `MaterialPair`, `materialPairFromFilename` 和 其余 2 项。 该文件 被 `entry/src/main/ets/pages/Index.ets` 和 `scripts/material-filenames.mjs` 导入。
 
-该文件 属于 Utility 层，并被其他层导入。
+该文件 属于 照片编辑工具 层，并被其他层导入。
 
 ## 公共 API
 

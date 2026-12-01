@@ -10,6 +10,9 @@ const {
   nextSeenVersionCode,
   resolveStartupUpdateAction,
   canOpenUpdatePrompt,
+  resolveDefaultReleaseNoteVersionId,
+  resolveSelectedReleaseNoteVersionId,
+  filterReleaseNoteSectionIds,
   computeReleaseNotesLayout
 } = await import('data:text/javascript;base64,' + Buffer.from(stripTypeScriptTypes(rulesSource)).toString('base64'));
 
@@ -114,6 +117,7 @@ function assertMediaExists(name) {
 if (RELEASE_NOTES_DOC.coverImage) {
   assertMediaExists(RELEASE_NOTES_DOC.coverImage);
 }
+const appUpdatesSource = readFileSync(new URL('../entry/src/main/ets/pages/AppUpdates.ets', import.meta.url), 'utf8');
 for (const section of RELEASE_NOTES_DOC.sections) {
   assert.ok(typeof section.id === 'string' && section.id.length > 0);
   assert.ok(!seenIds.has(section.id), `Duplicate release note section id: ${section.id}`);
@@ -124,8 +128,35 @@ for (const section of RELEASE_NOTES_DOC.sections) {
   assert.ok(hasBody, `Release note section ${section.id} must have summary or bullets`);
   if (section.image) {
     assertMediaExists(section.image);
+    assert.ok(appUpdatesSource.includes(`case '${section.image}':`),
+      `Missing resolveReleaseNoteMedia case for ${section.image} in AppUpdates.ets`);
     assert.ok(section.imageRatio === undefined || (Number.isFinite(section.imageRatio) && section.imageRatio > 0));
   }
 }
 
-console.log('PASS: release notes auto-show rules, mutual exclusion, responsive layout and content integrity');
+// 12. Version tabs selection, switching, fallback, and complete section coverage
+assert.ok(Array.isArray(RELEASE_NOTES_DOC.versions) && RELEASE_NOTES_DOC.versions.length >= 2);
+const versionIds = RELEASE_NOTES_DOC.versions.map((tab) => tab.id);
+assert.equal(new Set(versionIds).size, versionIds.length, 'Duplicate version tab id');
+assert.equal(resolveDefaultReleaseNoteVersionId(versionIds), '2.1.0');
+assert.equal(resolveDefaultReleaseNoteVersionId([]), '');
+assert.equal(resolveSelectedReleaseNoteVersionId('2.0.0', versionIds), '2.0.0');
+assert.equal(resolveSelectedReleaseNoteVersionId('unknown-version', versionIds), '2.1.0');
+assert.equal(resolveSelectedReleaseNoteVersionId('', versionIds), '2.1.0');
+
+const allSectionIds = RELEASE_NOTES_DOC.sections.map((section) => section.id);
+const coveredSectionIds = new Set();
+for (const tab of RELEASE_NOTES_DOC.versions) {
+  assert.ok(typeof tab.version === 'string' && tab.version.length > 0);
+  assert.ok(Array.isArray(tab.sectionIds) && tab.sectionIds.length > 0, `Version tab ${tab.id} must map to sections`);
+  const filtered = filterReleaseNoteSectionIds(tab.sectionIds, allSectionIds);
+  assert.deepEqual(filtered, tab.sectionIds, `Version tab ${tab.id} references unknown or duplicate sections`);
+  for (const id of tab.sectionIds) {
+    assert.ok(!coveredSectionIds.has(id), `Section ${id} assigned to multiple version tabs`);
+    coveredSectionIds.add(id);
+  }
+}
+assert.equal(coveredSectionIds.size, allSectionIds.length, 'All release note sections must be assigned to a version tab');
+assert.deepEqual(filterReleaseNoteSectionIds(['missing'], allSectionIds), allSectionIds);
+
+console.log('PASS: release notes auto-show rules, mutual exclusion, responsive layout, version tabs and content integrity');
