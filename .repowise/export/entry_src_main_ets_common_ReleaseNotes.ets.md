@@ -6,7 +6,7 @@
 
 `ReleaseNotes.ets` 定义了 `ReleaseNoteSection`, `ReleaseNotesDocument`, `hasReleaseNotesContent` 和 `RELEASE_NOTES_DOC`。 该文件 被 `entry/src/main/ets/pages/AppUpdates.ets`, `scripts/test-release-notes-rules.mjs` 和 `scripts/test-update-rules.mjs` 导入。
 
-该文件 属于 照片编辑通用逻辑 层，并被其他层导入。
+该文件 属于 照片编辑工具 层，并被其他层导入。
 
 ## 公共 API
 
@@ -22,7 +22,7 @@
 
 ## 变更历史
 
-历史共有 9 次提交，近 90 天有 9 次。 最近一次提交于 2026-12-01。 **Musher** 编写了当前 100% 的代码行（占提交数的 100%）。
+历史共有 10 次提交，近 90 天有 10 次。 最近一次提交于 2026-12-01。 **Musher** 编写了当前 100% 的代码行（占提交数的 100%）。
 
 ## 共同变更
 

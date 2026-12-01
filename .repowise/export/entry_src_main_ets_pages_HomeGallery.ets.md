@@ -6,7 +6,7 @@
 
 `HomeGallery.ets` 定义了 `HomeRecipe`, `HomeGallery` 和 `HOME_RECIPES`。 该文件 被 `entry/src/main/ets/pages/Index.ets` 导入。
 
-该文件 导入了 `entry/src/main/ets/common/AppLog.ets`, `entry/src/main/ets/common/HomeGalleryRules.ets` 和 `entry/src/main/ets/common/SelectionHaptics.ets`。 该文件 属于 Application 层。
+该文件 导入了 `entry/src/main/ets/common/AppLog.ets`, `entry/src/main/ets/common/HomeGalleryRules.ets` 和 `entry/src/main/ets/common/SelectionHaptics.ets`。 该文件 属于 发布记录与应用 层。
 
 ## 公共 API
 

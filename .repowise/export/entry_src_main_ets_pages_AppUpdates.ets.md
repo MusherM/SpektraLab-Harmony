@@ -6,7 +6,7 @@
 
 `AppUpdates.ets` 定义了 `AppUpdates`。 该文件 被 `entry/src/main/ets/pages/Index.ets`, `entry/src/main/ets/pages/Settings.ets` 和 `scripts/test-release-notes-rules.mjs` 导入。
 
-该文件 从本仓库导入了 4 个文件。 全部位于 `entry/src/main/ets/common`。 该文件 属于 发布记录与应用 层。
+该文件 从本仓库导入了 4 个文件。 全部位于 `entry/src/main/ets/common`。 该文件 属于 发布记录与应用 层，并被其他层导入。
 
 ## 公共 API
 
@@ -36,7 +36,7 @@
 
 ## 变更历史
 
-历史共有 4 次提交，近 90 天有 4 次。 最近一次提交于 2026-12-01。 **Musher** 编写了当前 100% 的代码行（占提交数的 100%）。
+历史共有 5 次提交，近 90 天有 5 次。 最近一次提交于 2026-12-01。 **Musher** 编写了当前 100% 的代码行（占提交数的 100%）。
 
 ## 共同变更
 
@@ -44,6 +44,6 @@
 
 - `entry/src/main/ets/entryability/EntryAbility.ets`: 共同提交 3 次 (最近一次共同修改于 2026-12-01)
 - `scripts/test-update-rules.mjs`: 共同提交 2 次 (最近一次共同修改于 2026-12-01)
-- `entry/src/main/cpp/types/libspektralab/index.d.ts`: 共同提交 2 次 (最近一次共同修改于 2026-12-01)
-- `entry/src/main/ets/pages/FormatPhotoPicker.ets`: 共同提交 2 次 (最近一次共同修改于 2026-12-01)
 - `native/editor_module.cpp`: 共同提交 2 次 (最近一次共同修改于 2026-12-01)
+- `entry/src/main/ets/pages/FormatPhotoPicker.ets`: 共同提交 2 次 (最近一次共同修改于 2026-12-01)
+- `entry/src/main/cpp/types/libspektralab/index.d.ts`: 共同提交 2 次 (最近一次共同修改于 2026-12-01)
