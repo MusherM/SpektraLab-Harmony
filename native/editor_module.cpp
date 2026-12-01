@@ -349,8 +349,8 @@ template<bool Linear>
 napi_value render(napi_env env, napi_callback_info info) {
     std::lock_guard<std::mutex> lock(resourcesMutex);
     try {
-        napi_value args[7]{};
-        size_t count = 7;
+        napi_value args[8]{};
+        size_t count = 8;
         if (napi_get_cb_info(env, info, &count, args, nullptr, nullptr) != napi_ok || count < 5)
             throw std::runtime_error("Expected resources, pixels, width, height and parameter JSON");
         const auto operation = count >= 6 ? operationFor(env, args[5]) : nullptr;
@@ -358,6 +358,13 @@ napi_value render(napi_env env, napi_callback_info info) {
         if (count >= 7) {
             bool parsedFast = false;
             if (napi_get_value_bool(env, args[6], &parsedFast) == napi_ok) fastMode = parsedFast;
+        }
+        bool preservePreviewCache = false;
+        if (count >= 8) {
+            bool parsedPreserve = false;
+            if (napi_get_value_bool(env, args[7], &parsedPreserve) == napi_ok) {
+                preservePreviewCache = parsedPreserve;
+            }
         }
         harmony_perf::ScopedRenderQuality qualityScope(
             fastMode ? harmony_perf::fast_quality() : harmony_perf::exact_quality());
@@ -375,6 +382,40 @@ napi_value render(napi_env env, napi_callback_info info) {
         auto engine = acquireEngine(path);
 
         const bool isPreview = uint64_t(w) * h <= previewSessionMaxPixels;
+        if (isPreview && preservePreviewCache) {
+            // Background pre-render: use a transient session so the active photo's previewCache stays hot.
+            Session session(nullptr, spk_session_release);
+            if constexpr (Linear) {
+                checkCancelled(operation);
+                const spk_image input{static_cast<float*>(raw), w, h, 3};
+                session.reset(spk_open(engine, &input, params.c_str(), nullptr));
+            } else {
+                const auto* pixels = static_cast<const uint8_t*>(raw);
+                const size_t npx = bytes / 4;
+                std::vector<float> rgb(npx * 3);
+                const auto& lut = u8_to_f32_lut();
+                float* dst = rgb.data();
+                std::atomic<bool> wasCancelled{false};
+#pragma omp parallel for schedule(static) if(npx >= 262144u)
+                for (size_t i = 0; i < npx; ++i) {
+                    if ((i & 65535u) == 0u && operation && operation->cancelled.load(std::memory_order_relaxed)) {
+                        wasCancelled.store(true, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (wasCancelled.load(std::memory_order_relaxed)) continue;
+                    dst[i * 3 + 0] = lut[pixels[i * 4 + 0]];
+                    dst[i * 3 + 1] = lut[pixels[i * 4 + 1]];
+                    dst[i * 3 + 2] = lut[pixels[i * 4 + 2]];
+                }
+                if (wasCancelled.load()) throw Cancelled();
+                checkCancelled(operation);
+                const spk_image input{rgb.data(), w, h, 3};
+                session.reset(spk_open(engine, &input, params.c_str(), nullptr));
+            }
+            if (!session) throw std::runtime_error(spk_last_error(engine));
+            return finishRender(env, engine, session.get(), w, h, operation, /*useReprint=*/false);
+        }
+
         if (isPreview) {
             const uint64_t hash = hashInputBuffer(raw, bytes);
             std::unordered_map<std::string, std::string> fields;

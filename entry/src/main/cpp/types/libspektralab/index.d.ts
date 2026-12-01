@@ -1,5 +1,5 @@
 export const render: (resources: string, pixels: ArrayBuffer, width: number, height: number, params: string,
-  operation?: number, fastMode?: boolean) => ArrayBuffer;
+  operation?: number, fastMode?: boolean, preservePreviewCache?: boolean) => ArrayBuffer;
 export interface RawFrame { pixels: ArrayBuffer; width: number; height: number; rawInfo?: string; warning?: string; displayPixels?: ArrayBuffer }
 export const decodeRaw: (fd: number, cacheDir: string, operation?: number) => RawFrame;
 export const predecodeRaw: (fd: number, cacheDir: string, operation?: number, fastMode?: boolean) => boolean;

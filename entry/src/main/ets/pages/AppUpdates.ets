@@ -3,13 +3,44 @@ import { productViewManager } from '@kit.AppGalleryKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { AppUpdateService } from '../common/AppUpdateService';
 import { AppLog } from '../common/AppLog';
-import { RELEASE_NOTES, ReleaseNote } from '../common/ReleaseNotes';
+import {
+  hasReleaseNotesContent,
+  RELEASE_NOTES_DOC,
+  ReleaseNotesDocument,
+  ReleaseNoteSection
+} from '../common/ReleaseNotes';
+import {
+  canOpenUpdatePrompt,
+  computeReleaseNotesLayout,
+  ReleaseNotesLayout,
+  resolveStartupUpdateAction
+} from '../common/ReleaseNotesRules';
+
+function resolveReleaseNoteMedia(name?: string): Resource | undefined {
+  switch (name) {
+    case 'release_note_01_home':
+      return $r('app.media.release_note_01_home');
+    case 'release_note_02_adjust':
+      return $r('app.media.release_note_02_adjust');
+    case 'release_note_03_border':
+      return $r('app.media.release_note_03_border');
+    case 'release_note_04_pager':
+      return $r('app.media.release_note_04_pager');
+    case 'release_note_05_quality':
+      return $r('app.media.release_note_05_quality');
+    case 'release_note_06_batch':
+      return $r('app.media.release_note_06_batch');
+    default:
+      return undefined;
+  }
+}
 
 @CustomDialog
 struct UpdatePrompt {
   controller: CustomDialogController;
   onLater: () => boolean = () => true;
   onStore: () => void = () => {};
+  onDismiss: () => void = () => {};
   @State private error: string = '';
 
   build() {
@@ -24,8 +55,12 @@ struct UpdatePrompt {
           .width(96).height(46).borderRadius(12).fontSize(16)
           .backgroundColor('#343233').fontColor('#ECE5DC').id('update-later')
           .onClick(() => {
-            if (this.onLater()) this.controller.close();
-            else this.error = '提醒设置保存失败，请重试';
+            if (this.onLater()) {
+              this.controller.close();
+              this.onDismiss();
+            } else {
+              this.error = '提醒设置保存失败，请重试';
+            }
           })
         Button('前往应用商店', {type: ButtonType.Normal})
           .layoutWeight(1).height(46).borderRadius(12).fontSize(16)
@@ -40,34 +75,241 @@ struct UpdatePrompt {
 @CustomDialog
 struct ReleaseNotesDialog {
   controller: CustomDialogController;
-  @StorageProp('darkroomWindowHeight') private windowHeight: number = 1600;
-  private readonly versionName: string = AppUpdateService.versionName();
+  onDismiss: () => void = () => {};
+  @StorageProp('darkroomWindowWidth') private windowWidth: number = 1260;
+  @StorageProp('darkroomWindowHeight') private windowHeight: number = 2720;
+  @StorageProp('darkroomTop') private topInset: number = 0;
+  @StorageProp('darkroomBottom') private bottomInset: number = 0;
+  @StorageProp('darkroomLeft') private leftInset: number = 0;
+  @StorageProp('darkroomRight') private rightInset: number = 0;
+  private readonly doc: ReleaseNotesDocument = RELEASE_NOTES_DOC;
+
+  private layoutMetrics(): ReleaseNotesLayout {
+    const ui = this.getUIContext();
+    return computeReleaseNotesLayout(
+      ui.px2vp(this.windowWidth),
+      ui.px2vp(this.windowHeight),
+      ui.px2vp(this.topInset),
+      ui.px2vp(this.bottomInset),
+      ui.px2vp(this.leftInset),
+      ui.px2vp(this.rightInset)
+    );
+  }
+
+  @Builder
+  mediaCard(media: Resource, ratio: number, caption: string, alt: string | undefined, compact: boolean) {
+    Column({space: 8}) {
+      if (ratio >= 1.0) {
+        Column() {
+          Image(media)
+            .width('100%')
+            .aspectRatio(ratio)
+            .objectFit(ImageFit.Cover)
+            .draggable(false)
+            .accessibilityText(alt ? alt : caption)
+        }
+        .width('100%')
+        .borderRadius(12)
+        .clip(true)
+        .backgroundColor('#141416')
+        .border({width: 0.5, color: '#3E3934', radius: 12})
+      } else {
+        Stack({alignContent: Alignment.Center}) {
+          Column() {
+            Image(media)
+              .height('100%')
+              .aspectRatio(ratio)
+              .objectFit(ImageFit.Cover)
+              .draggable(false)
+              .accessibilityText(alt ? alt : caption)
+          }
+          .height('100%')
+          .borderRadius(10)
+          .clip(true)
+          .border({width: 0.5, color: '#4B443C', radius: 10})
+          .shadow({radius: 18, color: '#66000000', offsetX: 0, offsetY: 6})
+        }
+        .width('100%')
+        .height(compact ? 210 : 284)
+        .padding({top: 10, bottom: 10, left: 12, right: 12})
+        .borderRadius(12)
+        .clip(true)
+        .backgroundColor('#141416')
+        .border({width: 0.5, color: '#3B3631', radius: 12})
+      }
+
+      if (caption) {
+        Text(caption)
+          .fontSize(12)
+          .lineHeight(18)
+          .fontColor('#9A9389')
+          .width('100%')
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  sectionItem(section: ReleaseNoteSection, index: number, total: number, compact: boolean) {
+    Column({space: 10}) {
+      if (section.image && resolveReleaseNoteMedia(section.image)) {
+        this.mediaCard(
+          resolveReleaseNoteMedia(section.image) as Resource,
+          section.imageRatio,
+          section.imageCaption,
+          section.imageAlt,
+          compact
+        )
+      }
+
+      Row({space: 8}) {
+        if (section.badge) {
+          Text(section.badge)
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#EFBD70')
+            .padding({left: 9, right: 9, top: 3, bottom: 3})
+            .borderRadius(99)
+            .backgroundColor('#2E271E')
+            .border({width: 0.5, color: '#584834', radius: 99})
+        }
+      }.width('100%').margin({top: 2})
+
+      Text(section.title)
+        .fontSize(17)
+        .fontWeight(FontWeight.Medium)
+        .lineHeight(24)
+        .fontColor('#F2ECE5')
+        .width('100%')
+
+      if (section.summary) {
+        Text(section.summary)
+          .fontSize(14)
+          .lineHeight(22)
+          .fontColor('#CBC4BA')
+          .width('100%')
+      }
+
+      if (section.bullets && section.bullets.length > 0) {
+        Column({space: 7}) {
+          ForEach(section.bullets, (bullet: string, bulletIndex: number) => {
+            Row({space: 8}) {
+              Column() {}
+                .width(4)
+                .height(4)
+                .borderRadius(2)
+                .backgroundColor('#EFBD70')
+                .margin({top: 9})
+              Text(bullet)
+                .fontSize(14)
+                .lineHeight(22)
+                .fontColor('#CBC4BA')
+                .layoutWeight(1)
+            }.width('100%').alignItems(VerticalAlign.Top)
+          }, (bullet: string, bulletIndex: number) => section.id + '-b-' + bulletIndex)
+        }.width('100%').alignItems(HorizontalAlign.Start)
+      }
+
+      if (index < total - 1) {
+        Divider().color('#343336').strokeWidth(0.5).margin({top: 8})
+      }
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+    .id('release-note-section-' + section.id)
+  }
 
   build() {
-    Column({space: 16}) {
-      Column({space: 6}) {
-        Text('更新日志').fontSize(20).fontWeight(FontWeight.Medium).fontColor('#F2ECE5')
-        Text(this.versionName).fontSize(15).fontColor('#C8BEB2')
-      }.width('100%').alignItems(HorizontalAlign.Start)
-      Divider().color('#454446').strokeWidth(0.5)
+    Column() {
+      Column({space: this.layoutMetrics().compact ? 4 : 6}) {
+        if (this.doc.subtitle) {
+          Text(this.doc.subtitle)
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#EFBD70')
+            .padding({left: 10, right: 10, top: 3, bottom: 3})
+            .borderRadius(99)
+            .backgroundColor('#2E271E')
+            .border({width: 0.5, color: '#584834', radius: 99})
+            .id('release-notes-subtitle')
+        }
+        Text(this.doc.title)
+          .fontSize(this.layoutMetrics().compact ? 19 : 22)
+          .fontWeight(FontWeight.Bold)
+          .lineHeight(this.layoutMetrics().compact ? 25 : 29)
+          .fontColor('#F2ECE5')
+          .width('100%')
+          .id('release-notes-title')
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .padding({
+        left: 20,
+        right: 20,
+        top: this.layoutMetrics().compact ? 16 : 20,
+        bottom: this.layoutMetrics().compact ? 12 : 14
+      })
+
+      Divider().color('#3B393D').strokeWidth(0.5)
+
       Scroll() {
         Column({space: 20}) {
-          ForEach(RELEASE_NOTES, (note: ReleaseNote) => {
-            Column({space: 6}) {
-              Text(note.title).fontSize(16).fontWeight(FontWeight.Medium).fontColor('#F2ECE5').width('100%')
-              Text(note.text).fontSize(15).lineHeight(24).fontColor('#C8BEB2').width('100%')
-            }.width('100%').alignItems(HorizontalAlign.Start)
-          }, (note: ReleaseNote) => note.title)
-        }.width('100%').alignItems(HorizontalAlign.Start).padding({right: 12, bottom: 8})
-      }.width('100%').constraintSize({maxHeight: Math.max(96, Math.min(360,
-        this.getUIContext().px2vp(this.windowHeight) * 0.8 - 190))})
-        .scrollBar(BarState.Auto).edgeEffect(EdgeEffect.None).id('release-notes-scroll')
-      Button('知道了', {type: ButtonType.Normal})
-        .width('100%').height(46).borderRadius(12).fontSize(16)
-        .backgroundColor('#EFBD70').fontColor('#32271D').id('release-notes-close')
-        .onClick(() => this.controller.close())
-    }.width('88%').padding(22).borderRadius(16).backgroundColor('#242426')
-      .border({width: 0.5, color: '#50473F'}).id('release-notes-dialog')
+          if (this.doc.lead) {
+            Text(this.doc.lead)
+              .fontSize(14)
+              .lineHeight(22)
+              .fontColor('#BFB8AE')
+              .width('100%')
+              .id('release-notes-lead')
+          }
+
+          ForEach(this.doc.sections, (section: ReleaseNoteSection, index: number) => {
+            this.sectionItem(section, index, this.doc.sections.length, this.layoutMetrics().compact)
+          }, (section: ReleaseNoteSection) => section.id)
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .padding({left: 20, right: 20, top: 16, bottom: 22})
+      }
+      .width('100%')
+      .constraintSize({maxHeight: this.layoutMetrics().scrollMaxHeightVp})
+      .scrollBar(BarState.Auto)
+      .scrollBarColor('#6A6258')
+      .edgeEffect(EdgeEffect.Spring)
+      .id('release-notes-scroll')
+
+      Divider().color('#3B393D').strokeWidth(0.5)
+
+      Column() {
+        Button(this.doc.confirmLabel, {type: ButtonType.Normal})
+          .width('100%')
+          .height(this.layoutMetrics().compact ? 42 : 46)
+          .borderRadius(12)
+          .fontSize(16)
+          .fontWeight(FontWeight.Medium)
+          .backgroundColor('#EFBD70')
+          .fontColor('#32271D')
+          .id('release-notes-close')
+          .onClick(() => {
+            this.controller.close();
+            this.onDismiss();
+          })
+      }
+      .width('100%')
+      .padding({
+        left: 20,
+        right: 20,
+        top: this.layoutMetrics().compact ? 12 : 14,
+        bottom: this.layoutMetrics().compact ? 14 : 18
+      })
+    }
+    .width(this.layoutMetrics().dialogWidthVp)
+    .constraintSize({maxHeight: this.layoutMetrics().maxDialogHeightVp})
+    .borderRadius(20)
+    .clip(true)
+    .backgroundColor('#202022')
+    .border({width: 0.5, color: '#50473F', radius: 20})
+    .shadow({radius: 36, color: '#99000000', offsetX: 0, offsetY: 14})
+    .id('release-notes-dialog')
   }
 }
 
@@ -79,13 +321,31 @@ export struct AppUpdates {
   @State private message: string = '';
   private active: boolean = false;
   private checkRevision: number = 0;
+  private releaseNotesOpen: boolean = false;
+  private releaseNotesAuto: boolean = false;
+  private releaseNotesPersisted: boolean = false;
+  private updatePromptOpen: boolean = false;
   private prompt: CustomDialogController = new CustomDialogController({
-    builder: UpdatePrompt({onLater: () => this.later(), onStore: () => this.openStore()}),
-    customStyle: true, alignment: DialogAlignment.Center, autoCancel: false, maskColor: '#99000000'
+    builder: UpdatePrompt({
+      onLater: () => this.later(),
+      onStore: () => this.openStore(),
+      onDismiss: () => this.handleUpdatePromptDismiss()
+    }),
+    cancel: () => this.handleUpdatePromptDismiss(),
+    customStyle: true,
+    alignment: DialogAlignment.Center,
+    autoCancel: false,
+    maskColor: '#99000000'
   });
   private notes: CustomDialogController = new CustomDialogController({
-    builder: ReleaseNotesDialog(), customStyle: true, alignment: DialogAlignment.Center,
-    autoCancel: true, maskColor: '#99000000'
+    builder: ReleaseNotesDialog({
+      onDismiss: () => this.handleReleaseNotesDismiss()
+    }),
+    cancel: () => this.handleReleaseNotesDismiss(),
+    customStyle: true,
+    alignment: DialogAlignment.Center,
+    autoCancel: true,
+    maskColor: '#B3000000'
   });
 
   aboutToAppear(): void { this.active = true; this.automaticCheck(); }
@@ -93,8 +353,15 @@ export struct AppUpdates {
   aboutToDisappear(): void {
     this.active = false;
     this.stopCheck();
-    this.prompt.close();
-    this.notes.close();
+    if (this.updatePromptOpen) {
+      this.updatePromptOpen = false;
+      this.prompt.close();
+    }
+    if (this.releaseNotesOpen) {
+      this.releaseNotesOpen = false;
+      AppStorage.setOrCreate('releaseNotesDialogOpen', false);
+      this.notes.close();
+    }
   }
 
   private stopCheck(): void {
@@ -106,10 +373,72 @@ export struct AppUpdates {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
   }
 
+  private handleUpdatePromptDismiss(): void {
+    this.updatePromptOpen = false;
+  }
+
+  private handleReleaseNotesDismiss(): void {
+    const wasAuto = this.releaseNotesAuto;
+    this.releaseNotesOpen = false;
+    this.releaseNotesAuto = false;
+    AppStorage.setOrCreate('releaseNotesDialogOpen', false);
+    if (wasAuto && !this.releaseNotesPersisted) {
+      this.releaseNotesPersisted = AppUpdateService.markReleaseNotesSeen(this.context());
+    }
+    if (wasAuto && this.active && this.ready && !this.controls) {
+      this.automaticCheck();
+    }
+  }
+
+  private openReleaseNotes(automatic: boolean): void {
+    if (this.releaseNotesOpen || this.updatePromptOpen) return;
+    if (!hasReleaseNotesContent()) return;
+    this.releaseNotesOpen = true;
+    this.releaseNotesAuto = automatic;
+    AppStorage.setOrCreate('releaseNotesDialogOpen', true);
+    if (automatic) {
+      this.releaseNotesPersisted = AppUpdateService.markReleaseNotesSeen(this.context());
+    }
+    this.notes.open();
+    AppLog.record('release notes dialog opened ' + (automatic ? 'automatic' : 'manual'));
+  }
+
   private automaticCheck(): void {
-    if (this.controls || !this.active || !this.ready || AppUpdateService.automaticAttempted) return;
-    AppUpdateService.automaticAttempted = true;
-    this.check(false);
+    if (this.controls || !this.active || !this.ready) return;
+    const page = this.getUIContext().getRouter().getState().name;
+    if (page !== 'Index') return;
+
+    let shouldShowNotes = false;
+    if (!AppUpdateService.releaseNotesAttempted) {
+      try {
+        shouldShowNotes = AppUpdateService.shouldAutoShowReleaseNotes(this.context(), hasReleaseNotesContent());
+      } catch (err) {
+        AppLog.failure('release notes check', err as BusinessError);
+        shouldShowNotes = false;
+      }
+      if (!shouldShowNotes) {
+        AppUpdateService.releaseNotesAttempted = true;
+      }
+    }
+
+    const action = resolveStartupUpdateAction(
+      shouldShowNotes,
+      AppUpdateService.releaseNotesAttempted,
+      AppUpdateService.automaticAttempted,
+      this.updatePromptOpen,
+      this.releaseNotesOpen
+    );
+
+    if (action === 'releaseNotes') {
+      AppUpdateService.releaseNotesAttempted = true;
+      this.openReleaseNotes(true);
+      return;
+    }
+
+    if (action === 'checkUpdate') {
+      AppUpdateService.automaticAttempted = true;
+      this.check(false);
+    }
   }
 
   private async check(manual: boolean): Promise<void> {
@@ -124,6 +453,8 @@ export struct AppUpdates {
       if (!this.active || revision !== this.checkRevision ||
         (manual ? page !== 'Settings' : page !== 'Index' || !this.ready)) return;
       if (available) {
+        if (!canOpenUpdatePrompt(manual, this.releaseNotesOpen, this.updatePromptOpen)) return;
+        this.updatePromptOpen = true;
         this.prompt.open();
         AppLog.record('update prompt opened ' + (manual ? 'manual' : 'automatic'));
       } else if (manual) this.message = '当前已是最新版本';
@@ -143,6 +474,7 @@ export struct AppUpdates {
     try {
       productViewManager.loadProduct(this.context(), {parameters: {bundleName: AppUpdateService.bundleName()}}, {
         onAppear: () => {
+          this.updatePromptOpen = false;
           this.prompt.close();
           AppLog.record('update store opened');
         },
@@ -164,9 +496,9 @@ export struct AppUpdates {
           Button(this.checking ? '取消检查' : '检查更新', {type: ButtonType.Normal})
             .height(44).borderRadius(10).fontSize(16).backgroundColor('#303032').fontColor('#ECEAE5')
             .id('check-updates').onClick(() => { if (this.checking) this.stopCheck(); else this.check(true); })
-          Button('更新日志', {type: ButtonType.Normal})
+          Button(RELEASE_NOTES_DOC.entryButtonLabel, {type: ButtonType.Normal})
             .height(44).borderRadius(10).fontSize(16).backgroundColor('#303032').fontColor('#ECEAE5')
-            .id('show-release-notes').onClick(() => { this.notes.open(); })
+            .id('show-release-notes').onClick(() => { this.openReleaseNotes(false); })
         }.width('100%')
         if (this.message) { Text(this.message).fontSize(14).fontColor('#C8BEB2').width('100%') }
       }.width('100%').alignItems(HorizontalAlign.Start)

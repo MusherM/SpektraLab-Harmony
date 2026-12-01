@@ -1,0 +1,38 @@
+# 文件: entry/src/main/ets/pages/BatchFilmstrip.ets
+
+# entry/src/main/ets/pages/BatchFilmstrip.ets
+
+## 概览
+
+`BatchFilmstrip.ets` 定义了 `BatchFilmstrip`。 该文件 被 `entry/src/main/ets/pages/Index.ets` 导入。
+
+该文件 导入了 `entry/src/main/ets/common/BatchRules.ets` 和 `entry/src/main/ets/common/EditorTheme.ets`。 该文件 属于 Application 层。
+
+## 公共 API
+
+- `class BatchFilmstrip`
+  - `onSelect()`
+  - `onOpenOverview()`
+  - `onAddMore()`
+  - `onOpenSyncSheet()`
+  - `onResetItem()`
+  - `onRemoveItem()`
+  - `overviewIcon()`
+  - `getThumb()`
+  - `build()`
+- `BatchFilmstripTile`
+  - `getThumb()`
+  - `onSelect()`
+  - `onSync()`
+  - `onReset()`
+  - `onRemove()`
+  - `contextMenu()`
+  - `build()`
+
+## 调用方
+
+- `entry/src/main/ets/pages/Index.ets`
+
+## 依赖
+
+- `entry/src/main/ets/common/BatchRules.ets`, `entry/src/main/ets/common/EditorTheme.ets`

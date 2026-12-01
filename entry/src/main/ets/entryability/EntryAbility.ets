@@ -13,6 +13,7 @@ export default class EntryAbility extends UIAbility {
   onCreate(want: Want): void {
     if (BuildProfile.DEBUG) {
       AppStorage.setOrCreate('updatePreviewAvailable', want.parameters?.['updatePreview'] === 'available');
+      AppStorage.setOrCreate('releaseNotesPreviewReset', want.parameters?.['releaseNotesPreview'] === 'reset');
     }
   }
 
@@ -32,7 +33,9 @@ export default class EntryAbility extends UIAbility {
     try {
       await main.setWindowLayoutFullScreen(true);
       const safeInsets = (): void => {
-        AppStorage.setOrCreate('darkroomWindowHeight', main.getWindowProperties().windowRect.height);
+        const rect = main.getWindowProperties().windowRect;
+        AppStorage.setOrCreate('darkroomWindowWidth', rect.width);
+        AppStorage.setOrCreate('darkroomWindowHeight', rect.height);
         const system = main.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
         const gesture = main.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
         AppStorage.setOrCreate('darkroomTop', system.topRect.height);

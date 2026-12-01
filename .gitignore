@@ -19,7 +19,14 @@ local.properties
 /.agents/
 /.codex/
 /.idea/
+/.mirasim/
+/.vscode/
 .DS_Store
+
+# Repowise local index, caches, secrets and runtime state (keep config and exported docs)
+/.repowise/*
+!/.repowise/config.yaml
+!/.repowise/export/
 
 # Internal reports, working assets and device captures
 /dev/*

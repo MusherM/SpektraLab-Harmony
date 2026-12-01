@@ -1,6 +1,6 @@
 import { EDITOR_CORNER_RADIUS as CORNER_RADIUS } from '../common/EditorTheme';
 import { CropEditor } from './CropEditor';
-import { editedPhoto, fullPhoto, geometryMap, hasCrop, PhotoGeometry } from '../common/PhotoGeometry';
+import { editedPhoto, fullPhoto, geometryMap, hasCrop, PhotoGeometry, selectRatio } from '../common/PhotoGeometry';
 import { FormatPhotoPicker } from './FormatPhotoPicker';
 import { HomeGallery, HomeRecipe } from './HomeGallery';
 import { AppUpdates } from './AppUpdates';
@@ -12,13 +12,13 @@ import { horizontalAdjustment } from '../common/InteractionRules';
 import { AppLog } from '../common/AppLog';
 import { AppReviewService } from '../common/AppReviewService';
 import { exportMime, exportExtension } from '../common/ExportFormat';
-import { isFastExport, normalizeExportQuality } from '../common/ExportQuality';
+import { ExportQuality, isFastExport, normalizeExportQuality } from '../common/ExportQuality';
 import { straightPhotoPixels } from '../common/PhotoPixels';
 import { rawPreviewRotation, orientedPixelMap } from '../common/RawOrientation';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { image } from '@kit.ImageKit';
-import { colorSpaceManager } from '@kit.ArkGraphics2D';
+import { colorSpaceManager, drawing } from '@kit.ArkGraphics2D';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import { taskpool, util } from '@kit.ArkTS';
@@ -27,6 +27,73 @@ import { FrameBorderCard } from './FrameBorderCard';
 import { ExportAttempt } from '../common/ExportAttempt';
 import { MaterialPager } from './MaterialPager';
 import { materialFanPlacement, FanPlacement } from '../common/MaterialPagerRules';
+import {
+  BATCH_MAX_PHOTOS,
+  BatchExportSummary,
+  BatchPhotoState,
+  DEFAULT_BATCH_VALUES,
+  Stock,
+  SyncOptions,
+  applyAdjustmentToItem,
+  applyBorderToItem,
+  applyStockPickToItem,
+  applySyncFromSource,
+  applyToneToItem,
+  canExportBatchItem,
+  clonePhotoGeometry,
+  countUnsavedPhotos,
+  createBatchPhoto,
+  hasBatchMaterials,
+  hasBatchTone,
+  isKnownPhotoFilename,
+  isKnownRawFilename,
+  mergeBatchUris,
+  nextActiveIndexAfterRemoval,
+  resetBatchPhoto,
+  shouldLiveSyncAdjustment,
+  summarizeBatchExport
+} from '../common/BatchRules';
+import {
+  BATCH_PRECOMPUTE_PHOTO_DECODE_CONCURRENCY,
+  BATCH_PRECOMPUTE_POSTPROCESS_CONCURRENCY,
+  BATCH_PRECOMPUTE_RAW_DECODE_CONCURRENCY,
+  BATCH_PRELOAD_MAX_AHEAD,
+  BATCH_STAGE_CACHE_MAX_BYTES,
+  BATCH_STAGE_CACHE_MAX_ITEMS,
+  BORDER_OVERLAY_CACHE_MAX_ITEMS,
+  BrowseDirection,
+  CachedPhotoKeysSnapshot,
+  ExpectedPhotoCacheKeys,
+  LruCacheIndex,
+  PhotoCacheReadiness,
+  PrecomputeCandidate,
+  computeExpectedCacheKeys,
+  directionalNeighborIndices,
+  estimatePixelMapBytes,
+  evaluatePhotoCacheReadiness,
+  framedCacheKey,
+  framingCacheKey,
+  geometryCacheKey,
+  planPrecomputeCandidates,
+  renderCacheKey,
+  resolveBrowseDirection,
+  tonedCacheKey
+} from '../common/BatchCacheRules';
+import {
+  DEFAULT_TONE_VALUES,
+  TONE_MAX,
+  TONE_MIN,
+  applyToneToRgbaBuffer,
+  buildToneColorMatrix,
+  formatToneValue,
+  hasToneAdjustments,
+  normalizeToneValue,
+  toneCacheKey
+} from '../common/ToneAdjustments';
+import { BatchFilmstrip } from './BatchFilmstrip';
+import { BatchSyncSheet } from './BatchSyncSheet';
+import { BatchContactSheet } from './BatchContactSheet';
+import { BatchExportModal } from './BatchExportModal';
 import nativeEngine, { RawFrame } from 'libspektralab.so';
 
 import { curves, uiMaterial } from '@kit.ArkUI';
@@ -40,12 +107,43 @@ const HANDLE_HEIGHT: number = 44;
 const COLLAPSED_HEIGHT: number = HANDLE_HEIGHT + 12;
 const BORDER_TAB: number = 2;
 const ADJUST_TAB: number = 3;
+const IDENTITY_COLOR_FILTER: ColorFilter = new ColorFilter([
+  1, 0, 0, 0, 0,
+  0, 1, 0, 0, 0,
+  0, 0, 1, 0, 0,
+  0, 0, 0, 1, 0
+]);
 
 interface MaterialPage {
   id: string;
   name: string;
   stock?: Stock;
   border?: FrameBorder;
+}
+
+interface CachedPhotoEntry {
+  id: string;
+  uri: string;
+  input: ArrayBuffer;
+  linear: boolean;
+  widthPx: number;
+  heightPx: number;
+  rawRotation: number;
+  warning: string;
+  original: image.PixelMap;
+  croppedOriginal?: image.PixelMap;
+  croppedOriginalKey: string;
+  preview?: image.PixelMap;
+  previewKey: string;
+  croppedPreview?: image.PixelMap;
+  croppedPreviewKey: string;
+  tonedFull?: image.PixelMap;
+  tonedFullKey: string;
+  croppedToned?: image.PixelMap;
+  croppedTonedKey: string;
+  framed?: image.PixelMap;
+  framedKey: string;
+  estimatedBytes: number;
 }
 
 @Component
@@ -121,21 +219,26 @@ struct DevelopingFilm {
   }
 }
 
-interface Stock {
-  id: string;
-  name: string;
-  paper: boolean;
-  group: string;
-  reversal: boolean;
-  monochrome: boolean;
-  targetPrint: string;
-}
 @Concurrent
 function renderPixels(path: string, input: ArrayBuffer, width: number, height: number,
   params: string, linear: boolean, rotation: number, geometry: PhotoGeometry, operation: number,
-  fastMode: boolean): image.PixelMap {
-  const rgba = linear ? nativeEngine.renderLinear(path, input, width, height, params, operation, fastMode) :
-    nativeEngine.render(path, input, width, height, params, operation, fastMode);
+  fastMode: boolean, tone?: number[], preservePreviewCache?: boolean): image.PixelMap {
+  const preserve = preservePreviewCache === true;
+  const rgba = linear
+    ? nativeEngine.renderLinear(path, input, width, height, params, operation, fastMode, preserve)
+    : nativeEngine.render(path, input, width, height, params, operation, fastMode, preserve);
+  if (tone && tone.length >= 3) {
+    applyToneToRgbaBuffer(rgba, tone[0], tone[1], tone[2]);
+  }
+  return geometryMap(rgba, width, height, rotation, geometry);
+}
+
+@Concurrent
+function renderTonedMap(rgba: ArrayBuffer, width: number, height: number, rotation: number,
+  geometry: PhotoGeometry, tone: number[]): image.PixelMap {
+  if (tone.length >= 3) {
+    applyToneToRgbaBuffer(rgba, tone[0], tone[1], tone[2]);
+  }
   return geometryMap(rgba, width, height, rotation, geometry);
 }
 
@@ -160,8 +263,11 @@ function predecodeRaw(fd: number, cacheDir: string, operation: number, fastMode:
 
 @Concurrent
 function renderRawPrint(path: string, fd: number, params: string, cacheDir: string, rotation: number,
-  geometry: PhotoGeometry, operation: number, fastMode: boolean): image.PixelMap {
+  geometry: PhotoGeometry, operation: number, fastMode: boolean, tone?: number[]): image.PixelMap {
   const frame = nativeEngine.renderRaw(path, fd, params, cacheDir, operation, fastMode);
+  if (tone && tone.length >= 3) {
+    applyToneToRgbaBuffer(frame.pixels, tone[0], tone[1], tone[2]);
+  }
   return geometryMap(frame.pixels, frame.width, frame.height, rotation, geometry);
 }
 
@@ -170,6 +276,8 @@ struct LeaveEditorDialog {
   controller: CustomDialogController;
   title: string = '放弃本次调整？';
   detail: string = '未保存的调整将丢失，原照片会保留。';
+  getTitle?: () => string;
+  getDetail?: () => string;
   confirmLabel: string = '放弃调整';
   keepLabel: string = '继续编辑';
   keep: () => void = () => {};
@@ -177,8 +285,8 @@ struct LeaveEditorDialog {
 
   build() {
     Column({space: 12}) {
-      Text(this.title).fontSize(20).fontWeight(FontWeight.Medium).fontColor('#F2ECE5')
-      Text(this.detail).fontSize(14).fontColor('#C8BEB2')
+      Text(this.getTitle ? this.getTitle() : this.title).fontSize(20).fontWeight(FontWeight.Medium).fontColor('#F2ECE5')
+      Text(this.getDetail ? this.getDetail() : this.detail).fontSize(14).fontColor('#C8BEB2')
       Row({space: 10}) {
         Button(this.confirmLabel, {type: ButtonType.Normal})
           .layoutWeight(1).height(44).borderRadius(CORNER_RADIUS).backgroundColor('#343233').fontColor('#ECE5DC')
@@ -196,7 +304,7 @@ struct LeaveEditorDialog {
 @Component
 struct Index {
   @StorageProp('exportFormat') private exportFormat: string = 'JPEG';
-  @StorageProp('exportQuality') private exportQuality: string = 'HIGH';
+  @StorageLink('exportQuality') private exportQuality: string = 'HIGH';
   @StorageProp('darkroomTop') private topInset: number = 0;
   @StorageProp('darkroomBottom') private bottomInset: number = 0;
   @StorageProp('darkroomLeft') private leftInset: number = 0;
@@ -229,7 +337,8 @@ struct Index {
   aboutToAppear(): void { this.editorActive = true; this.prepare(); }
 
   onPageShow(): void {
-    if (this.editorActive && this.linear && this.sourceUri && !this.importing && !this.exportAttempt) {
+    if (this.editorActive && this.linear && this.sourceUri && !this.importing && !this.exportAttempt &&
+      !this.exportModalOpen) {
       this.scheduleRawPredecode(200);
     }
   }
@@ -243,8 +352,18 @@ struct Index {
     this.stopImport();
     this.importRevision++;
     this.stopPreview(false);
+    this.batchExportCancelled = true;
+    if (this.batchExportAttempt) {
+      this.batchExportAttempt.cancelled = true;
+      nativeEngine.cancelOperation(this.batchExportAttempt.nativeOperation);
+    }
     if (this.exportAttempt && !this.exportAttempt.committing) this.finishSaveConfirmation(true);
     this.resumeSaveAuthorization();
+    this.clearTransientMessageTimer();
+    this.clearAllPhotoCache();
+    this.clearBorderOverlayCache();
+    this.clearAllThumbs();
+    this.batchItems = [];
     this.releaseNativeResources();
   }
 
@@ -288,7 +407,10 @@ struct Index {
         }).finally(() => {
           try { if (file) fs.closeSync(file); } catch (_) {}
           nativeEngine.endOperation(op);
-          if (this.predecodeOperation === op) this.predecodeOperation = 0;
+          if (this.predecodeOperation === op) {
+            this.predecodeOperation = 0;
+            if (this.editorActive && this.isBatch()) this.queueBatchPrecomputePump(this.preloadGen);
+          }
         });
       } catch (_) {
         try { if (file) fs.closeSync(file); } catch (_) {}
@@ -376,7 +498,7 @@ struct Index {
   }
 
   private compactHeight(): number {
-    return Math.min(310, this.windowHeight * 0.45) + HANDLE_HEIGHT - 2;
+    return Math.min(310, this.windowHeight * 0.45) + HANDLE_HEIGHT - 2 + (this.isBatch() ? 36 : 0);
   }
 
   private panelHeight(): number {
@@ -398,6 +520,14 @@ struct Index {
   private previewOperation: number = 0;
   @State private matched: boolean = false;
   @State private values: number[] = [0, 1, 1, 1];
+  @State private tone: number[] = DEFAULT_TONE_VALUES.slice();
+  private goodTone: number[] = DEFAULT_TONE_VALUES.slice();
+  @State private tonedFull?: image.PixelMap = undefined;
+  @State private croppedToned?: image.PixelMap = undefined;
+  @State private toneDragging: boolean = false;
+  @State private toneRendering: boolean = false;
+  private toneRenderInFlight: boolean = false;
+  private toneVersion: number = 0;
   private pinchStart: number = 1;
   private panX: number = 0;
   private panY: number = 0;
@@ -413,20 +543,26 @@ struct Index {
   private goodValues: number[] = [0, 1, 1, 1];
   private readonly labels: string[] = ['曝光', '颗粒', '光晕', '眩光'];
   private readonly limits: number[] = [3, 2, 4, 30];
+  private readonly toneLabels: string[] = ['色温', '对比度', '饱和度'];
+  private readonly toneIds: string[] = ['temperature', 'contrast', 'saturation'];
 
   private filmProfile(id: string): Stock {
     return this.films.find((stock: Stock) => stock.id === id)!;
   }
 
   // Native full-resolution exports automatically enable 256-row striping above 26 MP.
-  private params(film: string, paper: string, linear: boolean): string {
+  private paramsFor(film: string, paper: string, linear: boolean, values: number[]): string {
     return JSON.stringify({ product_defaults: true, film_stock: film, print_stock: paper, scan_film: this.filmProfile(film).reversal,
-      exposure_compensation_ev: this.values[0], grain_active: true, grain_amount: this.values[1],
-      halation_active: true, halation_amount: this.values[2], glare_active: true, glare_amount: this.values[3],
+      exposure_compensation_ev: values[0], grain_active: true, grain_amount: values[1],
+      halation_active: true, halation_amount: values[2], glare_active: true, glare_amount: values[3],
       auto_exposure: true, auto_exposure_method: 'balanced',
       input_color_space: linear ? 'ProPhoto RGB' : 'sRGB', input_cctf_decoding: !linear,
       output_color_space: 'sRGB', output_cctf_encoding: true,
       striped: false, strip_rows: 0 });
+  }
+
+  private params(film: string, paper: string, linear: boolean): string {
+    return this.paramsFor(film, paper, linear, this.values);
   }
 
   private async pixels(input: ArrayBuffer, w: number, h: number, linear: boolean,
@@ -436,6 +572,20 @@ struct Index {
       this.params(film, paper, linear), linear, this.rawRotation, fullPhoto(), operation, true);
     task.setTransferList([pixels]);
     return await taskpool.execute(task) as image.PixelMap;
+  }
+
+  private async applyExifOrientation(source: image.ImageSource, map: image.PixelMap,
+    cancelled?: () => boolean): Promise<void> {
+    let orientation = '1';
+    try { orientation = await source.getImageProperty(image.PropertyKey.ORIENTATION); } catch (_) {}
+    if (cancelled && cancelled()) throw new Error('Photo decode cancelled');
+    const names = ['Top-left', 'Top-right', 'Bottom-right', 'Bottom-left', 'Left-top', 'Right-top', 'Right-bottom', 'Left-bottom'];
+    const o = Number(orientation) || names.indexOf(orientation) + 1;
+    if (o === 2 || o === 5 || o === 7) await map.flip(true, false);
+    if (o === 4) await map.flip(false, true);
+    if (o === 3) await map.rotate(180);
+    if (o === 5 || o === 8) await map.rotate(270);
+    if (o === 6 || o === 7) await map.rotate(90);
   }
 
   private async readPhoto(fd: number, preview: boolean, cancelled: () => boolean): Promise<RawFrame> {
@@ -453,16 +603,7 @@ struct Index {
         if (cancelled()) throw new Error('Photo decode cancelled');
         // Convert pixels before discarding the source's ICC/color-space metadata.
         await map.applyColorSpace(colorSpaceManager.create(colorSpaceManager.ColorSpace.SRGB));
-        let orientation = '1';
-        try { orientation = await source.getImageProperty(image.PropertyKey.ORIENTATION); } catch (_) {}
-        if (cancelled()) throw new Error('Photo decode cancelled');
-        const names = ['Top-left','Top-right','Bottom-right','Bottom-left','Left-top','Right-top','Right-bottom','Left-bottom'];
-        const o = Number(orientation) || names.indexOf(orientation) + 1;
-        if (o === 2 || o === 5 || o === 7) await map.flip(true, false);
-        if (o === 4) await map.flip(false, true);
-        if (o === 3) await map.rotate(180);
-        if (o === 5 || o === 8) await map.rotate(270);
-        if (o === 6 || o === 7) await map.rotate(90);
+        await this.applyExifOrientation(source, map, cancelled);
         const decoded = await map.getImageInfo();
         const actual = decoded.size;
         const buf = new ArrayBuffer(actual.width * actual.height * 4);
@@ -473,14 +614,1029 @@ struct Index {
     } finally { await source.release(); }
   }
 
+  private async readThumbFromUri(uri: string): Promise<image.PixelMap | undefined> {
+    let file: fs.File | undefined;
+    try {
+      file = fs.openSync(uri, fs.OpenMode.READ_ONLY);
+      const source = image.createImageSource(file.fd);
+      try {
+        const info = await source.getImageInfo();
+        const scale = Math.min(1, 200 / Math.max(1, info.size.width, info.size.height));
+        const size: image.Size = {
+          width: Math.max(1, Math.round(info.size.width * scale)),
+          height: Math.max(1, Math.round(info.size.height * scale))
+        };
+        const map = await source.createPixelMap({
+          desiredSize: size, editable: true,
+          desiredPixelFormat: image.PixelMapFormat.RGBA_8888,
+          desiredDynamicRange: image.DecodingDynamicRange.SDR
+        });
+        try {
+          await map.applyColorSpace(colorSpaceManager.create(colorSpaceManager.ColorSpace.SRGB));
+          await this.applyExifOrientation(source, map);
+          return map;
+        } catch (err) {
+          map.release();
+          return undefined;
+        }
+      } finally { await source.release(); }
+    } catch (_) {
+      return undefined;
+    } finally {
+      try { if (file) fs.closeSync(file); } catch (_) {}
+    }
+  }
+
   @State private importing: boolean = false;
   private importRevision: number = 0;
   private importOperation: number = 0;
   private exportAttempt?: ExportAttempt;
   @State private waitingForSaveGrant: boolean = false;
   private resumeSaveGrant?: () => void;
-  private replacementUri: string = '';
+  private replacementUris: string[] = [];
   private replacementRecipe?: HomeRecipe;
+
+  @State private batchItems: BatchPhotoState[] = [];
+  @State private activeIndex: number = 0;
+  @State private syncAll: boolean = true;
+  @State private batchRevision: number = 0;
+  @State private thumbRevision: number = 0;
+  @State private overviewOpen: boolean = false;
+  @State private syncSheetOpen: boolean = false;
+  @State private syncSourceIndex: number = 0;
+  private syncTargetIndices: number[] = [];
+  @State private syncTargetDescription: string = '';
+  @State private exportModalOpen: boolean = false;
+  @State private exportModalState: string = 'confirm';
+  private exportScopeIndices: number[] = [];
+  @State private exportSummary: BatchExportSummary = {
+    targetIndices: [], exportableIndices: [], skippedRawIndices: [], skippedUneditedIndices: [], skippedFailedIndices: []
+  };
+  @State private exportCurrentStep: number = 0;
+  @State private exportTotalSteps: number = 0;
+  @State private exportSavedCount: number = 0;
+  private exportFailedIndices: number[] = [];
+  @State private exportFailedCount: number = 0;
+  @State private exportFailedNamesText: string = '';
+  @State private exportCancelledRemaining: boolean = false;
+  @State private exportCurrentId: string = '';
+  @State private exportCurrentName: string = '';
+  @State private exportCurrentStockLabel: string = '';
+  @State private exportCurrentStage: string = '';
+  @State private exportModalError: string = '';
+  @State private pickerAppendMode: boolean = false;
+  @State private pickerMaxCount: number = BATCH_MAX_PHOTOS;
+  private batchSequence: number = 0;
+  private readonly baseThumbs: Map<string, image.PixelMap> = new Map<string, image.PixelMap>();
+  private readonly lookThumbs: Map<string, image.PixelMap> = new Map<string, image.PixelMap>();
+  private thumbQueueGen: number = 0;
+  private batchExportCancelled: boolean = false;
+  private batchExportAttempt?: ExportAttempt;
+  private stagePhotoId: string = '';
+  private stageGeometryKey: string = 'full';
+  private stagePreviewKey: string = '';
+  private stageToneKey: string = '';
+  private stageFramedKey: string = '';
+  private readonly photoCache: Map<string, CachedPhotoEntry> = new Map<string, CachedPhotoEntry>();
+  private readonly photoCacheLru: LruCacheIndex = new LruCacheIndex(
+    BATCH_STAGE_CACHE_MAX_ITEMS, BATCH_STAGE_CACHE_MAX_BYTES
+  );
+  private readonly borderOverlayCache: Map<string, image.PixelMap> = new Map<string, image.PixelMap>();
+  private readonly borderOverlayLru: LruCacheIndex = new LruCacheIndex(
+    BORDER_OVERLAY_CACHE_MAX_ITEMS, 64 * 1024 * 1024
+  );
+  private previousActiveIndex: number = -1;
+  private browseDirection: BrowseDirection = 0;
+  private recentPhotoId: string = '';
+  private readonly decodeInFlight: Map<string, Promise<boolean>> = new Map<string, Promise<boolean>>();
+  private readonly decodeOperations: Map<string, number> = new Map<string, number>();
+  private decodePhotoActive: number = 0;
+  private decodeRawActive: number = 0;
+  private renderPrecomputeActiveId: string = '';
+  private renderPrecomputeTargetKey: string = '';
+  private renderPrecomputeOperation: number = 0;
+  private renderPrecomputePromise?: Promise<boolean>;
+  private readonly postProcessInFlight: Set<string> = new Set<string>();
+  private preloadGen: number = 0;
+  private preloadTimer: number = -1;
+  private preloadPumpQueuedGen: number = -1;
+  private transientMessageTimer: number = -1;
+
+  private isBatch(): boolean { return this.batchItems.length > 1; }
+  private activeItem(): BatchPhotoState | undefined { return this.batchItems[this.activeIndex]; }
+  private bumpBatch(): void { this.batchRevision++; }
+
+  private clearTransientMessageTimer(): void {
+    if (this.transientMessageTimer !== -1) {
+      clearTimeout(this.transientMessageTimer);
+      this.transientMessageTimer = -1;
+    }
+  }
+
+  private showTransientMessage(text: string, durationMs: number = 2600): void {
+    this.clearTransientMessageTimer();
+    this.message = text;
+    if (!text) return;
+    this.transientMessageTimer = setTimeout(() => {
+      this.transientMessageTimer = -1;
+      if (this.editorActive && this.message === text) this.message = '';
+    }, durationMs);
+  }
+
+  private setBatchSyncMode(nextSyncAll: boolean): void {
+    if (this.syncAll === nextSyncAll) return;
+    this.syncAll = nextSyncAll;
+    this.bumpBatch();
+    this.showTransientMessage(nextSyncAll
+      ? '已切换为整组调整（曝光与裁切独立）'
+      : '已切换为单张调整');
+  }
+
+  private pixelMapBytes(map: image.PixelMap | undefined, fallbackW: number, fallbackH: number): number {
+    if (!map) return 0;
+    try {
+      const size = map.getImageInfoSync().size;
+      return estimatePixelMapBytes(size.width, size.height);
+    } catch (_) {
+      return estimatePixelMapBytes(fallbackW, fallbackH);
+    }
+  }
+
+  private estimateEntryBytes(entry: CachedPhotoEntry): number {
+    return entry.input.byteLength +
+      this.pixelMapBytes(entry.original, entry.widthPx, entry.heightPx) +
+      this.pixelMapBytes(entry.croppedOriginal, entry.widthPx, entry.heightPx) +
+      this.pixelMapBytes(entry.preview, entry.widthPx, entry.heightPx) +
+      this.pixelMapBytes(entry.croppedPreview, entry.widthPx, entry.heightPx) +
+      this.pixelMapBytes(entry.tonedFull, entry.widthPx, entry.heightPx) +
+      this.pixelMapBytes(entry.croppedToned, entry.widthPx, entry.heightPx) +
+      this.pixelMapBytes(entry.framed, entry.widthPx, entry.heightPx);
+  }
+
+  private releaseCachedEntry(entry: CachedPhotoEntry): void {
+    entry.framed?.release();
+    entry.croppedToned?.release();
+    entry.tonedFull?.release();
+    entry.croppedPreview?.release();
+    entry.preview?.release();
+    entry.croppedOriginal?.release();
+    entry.original.release();
+  }
+
+  private buildProtectedCachePins(extraPinId?: string, includeWindow: boolean = false): Set<string> {
+    const pins = new Set<string>();
+    if (this.stagePhotoId) pins.add(this.stagePhotoId);
+    if (this.recentPhotoId) pins.add(this.recentPhotoId);
+    if (extraPinId) pins.add(extraPinId);
+    if (this.renderPrecomputeActiveId) pins.add(this.renderPrecomputeActiveId);
+    this.postProcessInFlight.forEach((id: string) => pins.add(id));
+    if (includeWindow && this.batchItems.length > 1) {
+      const neighbors = directionalNeighborIndices(
+        this.batchItems.length,
+        this.activeIndex,
+        this.browseDirection,
+        BATCH_PRELOAD_MAX_AHEAD,
+        (index: number): boolean => this.batchItems[index].failedLoad
+      );
+      for (const idx of neighbors) {
+        const neighbor = this.batchItems[idx];
+        if (neighbor) pins.add(neighbor.id);
+      }
+    }
+    return pins;
+  }
+
+  private evictPhotoCacheIfNeeded(pinnedId?: string): void {
+    const pins = this.buildProtectedCachePins(pinnedId, false);
+    const victims = this.photoCacheLru.evictableIdsWithPins(pins);
+    for (const id of victims) {
+      this.photoCacheLru.remove(id);
+      const victim = this.photoCache.get(id);
+      if (victim) {
+        this.photoCache.delete(id);
+        this.releaseCachedEntry(victim);
+      }
+    }
+  }
+
+  private canAdmitPrecomputeDecode(targetId: string): boolean {
+    if (this.photoCache.has(targetId)) return true;
+    const softByteLimit = Math.floor(BATCH_STAGE_CACHE_MAX_BYTES * 0.85);
+    if (this.photoCacheLru.size() < BATCH_STAGE_CACHE_MAX_ITEMS - 1 &&
+      this.photoCacheLru.totalBytes() < softByteLimit) {
+      return true;
+    }
+    const estimatedNextBytes = 16 * 1024 * 1024;
+    const protectedPins = this.buildProtectedCachePins(targetId, true);
+    const victims = this.photoCacheLru.evictableIdsWithPins(protectedPins, 1, estimatedNextBytes);
+    for (const id of victims) {
+      this.photoCacheLru.remove(id);
+      const victim = this.photoCache.get(id);
+      if (victim) {
+        this.photoCache.delete(id);
+        this.releaseCachedEntry(victim);
+      }
+    }
+    return this.photoCacheLru.size() < BATCH_STAGE_CACHE_MAX_ITEMS - 1 &&
+      this.photoCacheLru.totalBytes() + estimatedNextBytes <= BATCH_STAGE_CACHE_MAX_BYTES;
+  }
+
+  private removePhotoCacheEntry(id: string): void {
+    this.photoCacheLru.remove(id);
+    const entry = this.photoCache.get(id);
+    if (entry) {
+      this.photoCache.delete(id);
+      this.releaseCachedEntry(entry);
+    }
+  }
+
+  private invalidateCachedDerived(id: string, dropPreview: boolean, dropFramed: boolean,
+    dropCrop: boolean = false, dropTone: boolean = false): void {
+    const entry = this.photoCache.get(id);
+    if (!entry) return;
+    if (dropCrop) {
+      entry.croppedOriginal?.release();
+      entry.croppedOriginal = undefined;
+      entry.croppedOriginalKey = '';
+      entry.croppedPreview?.release();
+      entry.croppedPreview = undefined;
+      entry.croppedPreviewKey = '';
+      entry.croppedToned?.release();
+      entry.croppedToned = undefined;
+      entry.croppedTonedKey = '';
+    }
+    if (dropPreview) {
+      entry.preview?.release();
+      entry.preview = undefined;
+      entry.previewKey = '';
+      entry.croppedPreview?.release();
+      entry.croppedPreview = undefined;
+      entry.croppedPreviewKey = '';
+    }
+    if (dropTone || dropPreview) {
+      entry.tonedFull?.release();
+      entry.tonedFull = undefined;
+      entry.tonedFullKey = '';
+      entry.croppedToned?.release();
+      entry.croppedToned = undefined;
+      entry.croppedTonedKey = '';
+    }
+    if (dropFramed || dropPreview || dropCrop || dropTone) {
+      entry.framed?.release();
+      entry.framed = undefined;
+      entry.framedKey = '';
+    }
+    entry.estimatedBytes = this.estimateEntryBytes(entry);
+    this.photoCacheLru.updateBytes(id, entry.estimatedBytes);
+  }
+
+  private evictAllInactivePhotoCache(): void {
+    this.photoCache.forEach((entry: CachedPhotoEntry) => {
+      this.releaseCachedEntry(entry);
+    });
+    this.photoCache.clear();
+    this.photoCacheLru.clear();
+  }
+
+  private clearAllPhotoCache(): void {
+    this.cancelBatchPreload();
+    this.evictAllInactivePhotoCache();
+  }
+
+  private async getOrLoadBorderOverlay(border: FrameBorder): Promise<image.PixelMap | undefined> {
+    if (!border.id || !border.width) return undefined;
+    const cached = this.borderOverlayCache.get(border.id);
+    if (cached) {
+      this.borderOverlayLru.touch(border.id, estimatePixelMapBytes(border.width, border.height));
+      return cached;
+    }
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const loaded = await loadBorderOverlay(ctx.resourceManager, border);
+    if (!loaded) return undefined;
+    if (!this.editorActive) {
+      loaded.release();
+      return undefined;
+    }
+    const existing = this.borderOverlayCache.get(border.id);
+    if (existing) {
+      loaded.release();
+      this.borderOverlayLru.touch(border.id, estimatePixelMapBytes(border.width, border.height));
+      return existing;
+    }
+    this.borderOverlayCache.set(border.id, loaded);
+    this.borderOverlayLru.touch(border.id, estimatePixelMapBytes(border.width, border.height));
+    const victims = this.borderOverlayLru.evictableIds(this.borderId || border.id);
+    for (const id of victims) {
+      if (id === border.id || id === this.borderId) continue;
+      this.borderOverlayLru.remove(id);
+      const old = this.borderOverlayCache.get(id);
+      if (old) {
+        this.borderOverlayCache.delete(id);
+        old.release();
+      }
+    }
+    return loaded;
+  }
+
+  private clearBorderOverlayCache(): void {
+    this.borderOverlay = undefined;
+    this.borderOverlayCache.forEach((overlay: image.PixelMap) => overlay.release());
+    this.borderOverlayCache.clear();
+    this.borderOverlayLru.clear();
+  }
+
+  private buildCurrentStageEntry(): CachedPhotoEntry | undefined {
+    if (!this.stagePhotoId || !this.original || !this.input) return undefined;
+    const item = this.batchItems.find((entry: BatchPhotoState) => entry.id === this.stagePhotoId);
+    if (!item) return undefined;
+    const validPreviewKey = (this.preview && this.goodFilm && this.goodPaper)
+      ? renderCacheKey(this.goodFilm, this.goodPaper, this.goodValues)
+      : '';
+    const validToneKey = (this.tonedFull && this.stageToneKey) ? this.stageToneKey : '';
+    const geomKey = geometryCacheKey(this.geometry);
+    const entry: CachedPhotoEntry = {
+      id: this.stagePhotoId,
+      uri: this.sourceUri,
+      input: this.input,
+      linear: this.linear,
+      widthPx: this.widthPx,
+      heightPx: this.heightPx,
+      rawRotation: this.rawRotation,
+      warning: item.warning,
+      original: this.original,
+      croppedOriginal: this.croppedOriginal,
+      croppedOriginalKey: this.croppedOriginal ? geomKey : '',
+      preview: validPreviewKey ? this.preview : undefined,
+      previewKey: validPreviewKey,
+      croppedPreview: validPreviewKey && this.croppedPreview ? this.croppedPreview : undefined,
+      croppedPreviewKey: validPreviewKey && this.croppedPreview ? (validPreviewKey + '|' + geomKey) : '',
+      tonedFull: validToneKey ? this.tonedFull : undefined,
+      tonedFullKey: validToneKey,
+      croppedToned: validToneKey && this.croppedToned ? this.croppedToned : undefined,
+      croppedTonedKey: validToneKey && this.croppedToned ? (validToneKey + '|' + geomKey) : '',
+      framed: this.framed,
+      framedKey: this.framed ? this.stageFramedKey : '',
+      estimatedBytes: 0
+    };
+    if (!validPreviewKey) {
+      this.preview?.release();
+      this.croppedPreview?.release();
+    }
+    if (!validToneKey) {
+      this.tonedFull?.release();
+      this.croppedToned?.release();
+    }
+    entry.estimatedBytes = this.estimateEntryBytes(entry);
+    return entry;
+  }
+
+  private stashEntryIntoCache(entry: CachedPhotoEntry | undefined, pinnedId?: string): void {
+    if (!entry) return;
+    const prev = this.photoCache.get(entry.id);
+    if (prev && prev !== entry) this.releaseCachedEntry(prev);
+    this.photoCache.set(entry.id, entry);
+    this.photoCacheLru.touch(entry.id, entry.estimatedBytes);
+    this.evictPhotoCacheIfNeeded(pinnedId ?? entry.id);
+  }
+
+  private detachStageWithoutRelease(): void {
+    this.stagePhotoId = '';
+    this.stageGeometryKey = 'full';
+    this.stagePreviewKey = '';
+    this.stageToneKey = '';
+    this.stageFramedKey = '';
+    this.original = undefined;
+    this.preview = undefined;
+    this.croppedOriginal = undefined;
+    this.croppedPreview = undefined;
+    this.tonedFull = undefined;
+    this.croppedToned = undefined;
+    this.framed = undefined;
+    this.borderOverlay = undefined;
+    this.input = undefined;
+  }
+
+  private cancelBatchPreload(keepId?: string): void {
+    this.preloadGen++;
+    this.preloadPumpQueuedGen = -1;
+    if (this.preloadTimer !== -1) {
+      clearTimeout(this.preloadTimer);
+      this.preloadTimer = -1;
+    }
+    const cancelDecodeIds: string[] = [];
+    this.decodeOperations.forEach((op: number, id: string) => {
+      if (!keepId || id !== keepId) {
+        nativeEngine.cancelOperation(op);
+        cancelDecodeIds.push(id);
+      }
+    });
+    for (const id of cancelDecodeIds) {
+      this.decodeOperations.delete(id);
+    }
+    if (this.renderPrecomputeOperation && (!keepId || this.renderPrecomputeActiveId !== keepId)) {
+      nativeEngine.cancelOperation(this.renderPrecomputeOperation);
+      this.renderPrecomputeOperation = 0;
+    }
+  }
+
+  private queueBatchPrecomputePump(gen: number): void {
+    if (gen !== this.preloadGen || this.preloadPumpQueuedGen === gen) return;
+    this.preloadPumpQueuedGen = gen;
+    Promise.resolve().then(() => {
+      if (this.preloadPumpQueuedGen === gen) this.preloadPumpQueuedGen = -1;
+      this.pumpBatchPrecompute(gen);
+    });
+  }
+
+  private scheduleBatchPreload(delayMs: number = 120): void {
+    if (this.preloadTimer !== -1) {
+      clearTimeout(this.preloadTimer);
+      this.preloadTimer = -1;
+    }
+    if (!this.editorActive || !this.isBatch() || this.exportModalOpen || !!this.exportAttempt ||
+      this.cropOpen || this.framingOpen || this.choosingPhoto) {
+      return;
+    }
+    const gen = ++this.preloadGen;
+    this.preloadTimer = setTimeout(() => {
+      this.preloadTimer = -1;
+      this.pumpBatchPrecompute(gen);
+    }, delayMs);
+  }
+
+  private expectedKeysForItem(item: BatchPhotoState): ExpectedPhotoCacheKeys {
+    const hasMat = hasBatchMaterials(item);
+    const borderFilmName = this.borderFilm(hasMat ? item.film : '');
+    return computeExpectedCacheKeys(item, toneCacheKey(item.tone), borderFilmName);
+  }
+
+  private snapshotForCachedEntry(entry: CachedPhotoEntry): CachedPhotoKeysSnapshot {
+    return {
+      croppedOriginalKey: entry.croppedOriginal ? entry.croppedOriginalKey : '',
+      hasPreview: !!entry.preview,
+      previewKey: entry.preview ? entry.previewKey : '',
+      croppedPreviewKey: entry.croppedPreview ? entry.croppedPreviewKey : '',
+      hasTonedFull: !!entry.tonedFull,
+      tonedFullKey: entry.tonedFull ? entry.tonedFullKey : '',
+      croppedTonedKey: entry.croppedToned ? entry.croppedTonedKey : '',
+      hasFramed: !!entry.framed,
+      framedKey: entry.framed ? entry.framedKey : ''
+    };
+  }
+
+  private applyPendingCropIfNeeded(item: BatchPhotoState, widthPx: number, heightPx: number,
+    rawRotation: number): boolean {
+    if (item.pendingCropRatio.length === 0 || widthPx <= 0 || heightPx <= 0) return false;
+    const totalRotation = (rawRotation + item.geometry.angle) % 360;
+    const sideways = totalRotation % 180 !== 0;
+    const aspect = sideways ? heightPx / widthPx : widthPx / heightPx;
+    const baseGeom: PhotoGeometry = {
+      angle: item.geometry.angle, ratio: 'free', left: 0, top: 0, right: 1, bottom: 1
+    };
+    item.geometry = selectRatio(baseGeom, item.pendingCropRatio, aspect);
+    item.pendingCropRatio = '';
+    return true;
+  }
+
+  private updatePrecomputedLookThumb(item: BatchPhotoState, entry: CachedPhotoEntry,
+    expected: ExpectedPhotoCacheKeys): void {
+    const hasEffect = hasBatchMaterials(item) || hasBatchTone(item) ||
+      item.borderId.length > 0 || expected.geometryKey !== 'full';
+    if (!hasEffect) {
+      this.invalidateLookThumb(item.id);
+      return;
+    }
+    const source = entry.framed ?? entry.croppedToned ?? entry.tonedFull ??
+      entry.croppedPreview ?? entry.preview ?? entry.croppedOriginal ?? entry.original;
+    const scaled = this.scaleThumbFromPixelMap(source, 200);
+    if (scaled) this.setThumb(this.lookThumbs, item.id, scaled);
+  }
+
+  private pumpBatchPrecompute(gen: number): void {
+    if (gen !== this.preloadGen || !this.editorActive || !this.isBatch() || !this.assets ||
+      this.exportModalOpen || !!this.exportAttempt || this.cropOpen || this.framingOpen || this.choosingPhoto) {
+      return;
+    }
+    if (this.busy || this.rendering || this.toneDragging || this.toneRendering || this.borderLoading) {
+      return;
+    }
+
+    const readinessById = new Map<string, PhotoCacheReadiness>();
+    for (const item of this.batchItems) {
+      if (item.id === this.stagePhotoId) {
+        readinessById.set(item.id, {
+          decoded: true, geometryReady: true, previewReady: true, toneReady: true, framedReady: true
+        });
+        continue;
+      }
+      const cached = this.photoCache.get(item.id);
+      if (!cached) continue;
+      const expected = this.expectedKeysForItem(item);
+      readinessById.set(item.id, evaluatePhotoCacheReadiness(item, this.snapshotForCachedEntry(cached), expected));
+    }
+
+    const inFlightIds = new Set<string>();
+    this.decodeInFlight.forEach((_promise: Promise<boolean>, id: string) => inFlightIds.add(id));
+    if (this.renderPrecomputeActiveId) inFlightIds.add(this.renderPrecomputeActiveId);
+    this.postProcessInFlight.forEach((id: string) => inFlightIds.add(id));
+
+    const candidates: PrecomputeCandidate[] = planPrecomputeCandidates(
+      this.batchItems,
+      this.activeIndex,
+      this.browseDirection,
+      readinessById,
+      inFlightIds,
+      BATCH_PRELOAD_MAX_AHEAD
+    );
+    if (candidates.length === 0) return;
+
+    // Stage 3: Tone + crop + border postprocess (does not hold native film engine mutex).
+    for (const candidate of candidates) {
+      if (candidate.stage !== 'postprocess') continue;
+      if (this.postProcessInFlight.size >= BATCH_PRECOMPUTE_POSTPROCESS_CONCURRENCY) break;
+      const item = this.batchItems[candidate.index];
+      if (item) void this.precomputePostProcess(item, gen);
+    }
+
+    // Stage 2: Native film/paper render (strictly 1 serial slot; preserves active previewCache).
+    if (!this.renderPrecomputeActiveId) {
+      for (const candidate of candidates) {
+        if (candidate.stage !== 'render') continue;
+        const item = this.batchItems[candidate.index];
+        if (item) {
+          void this.startPrecomputeFilmRender(item, gen);
+          break;
+        }
+      }
+    }
+
+    // Stage 1: Photo/RAW decode (up to 2 JPG/HEIF concurrent, 1 RAW serial, max 2 total).
+    for (const candidate of candidates) {
+      if (candidate.stage !== 'decode') continue;
+      if (this.decodePhotoActive + this.decodeRawActive >= BATCH_PRECOMPUTE_PHOTO_DECODE_CONCURRENCY) break;
+      const item = this.batchItems[candidate.index];
+      if (!item) continue;
+      const knownPhoto = isKnownPhotoFilename(item.name);
+      if (!knownPhoto) {
+        if (this.decodeRawActive >= BATCH_PRECOMPUTE_RAW_DECODE_CONCURRENCY || this.predecodeOperation !== 0) {
+          continue;
+        }
+      }
+      if (!this.canAdmitPrecomputeDecode(item.id)) continue;
+      void this.startPrecomputeDecode(item, gen, !knownPhoto);
+    }
+  }
+
+  private startPrecomputeDecode(item: BatchPhotoState, gen: number, isRawSlot: boolean): Promise<boolean> {
+    const existing = this.decodeInFlight.get(item.id);
+    if (existing) return existing;
+    if (isRawSlot) this.decodeRawActive++;
+    else this.decodePhotoActive++;
+    const promise = this.decodeIntoCache(item, gen).finally(() => {
+      if (isRawSlot) this.decodeRawActive = Math.max(0, this.decodeRawActive - 1);
+      else this.decodePhotoActive = Math.max(0, this.decodePhotoActive - 1);
+      if (this.decodeInFlight.get(item.id) === promise) {
+        this.decodeInFlight.delete(item.id);
+      }
+      if (gen === this.preloadGen) this.queueBatchPrecomputePump(gen);
+    });
+    this.decodeInFlight.set(item.id, promise);
+    return promise;
+  }
+
+  private async decodeIntoCache(item: BatchPhotoState, gen: number): Promise<boolean> {
+    const started = Date.now();
+    const targetId = item.id;
+    const targetUri = item.uri;
+    const isHardStale = (): boolean => !this.editorActive || this.exportModalOpen || !!this.exportAttempt ||
+      !this.batchItems.some((entry: BatchPhotoState) => entry.id === targetId);
+    const isCancelled = (): boolean => isHardStale() ||
+      (gen !== this.preloadGen && this.activeItem()?.id !== targetId);
+    if (isHardStale() || this.photoCache.has(targetId) || this.stagePhotoId === targetId) return false;
+
+    const knownPhoto = isKnownPhotoFilename(item.name);
+    const knownRaw = isKnownRawFilename(item.name);
+    const cacheDir = (this.getUIContext().getHostContext() as common.UIAbilityContext).cacheDir;
+    let file: fs.File | undefined;
+    let operation = 0;
+    let raw = false;
+    try {
+      file = fs.openSync(targetUri, fs.OpenMode.READ_ONLY);
+      let frame: RawFrame;
+      let rotation = 0;
+      if (knownPhoto) {
+        frame = await this.readPhoto(file.fd, true, () => isCancelled());
+      } else {
+        operation = nativeEngine.beginOperation();
+        this.decodeOperations.set(targetId, operation);
+        try {
+          frame = await taskpool.execute(
+            new taskpool.Task(decodeRaw, file.fd, cacheDir, operation), taskpool.Priority.LOW
+          ) as RawFrame;
+          raw = true;
+        } catch (err) {
+          if (isCancelled()) return false;
+          if (knownRaw) return false;
+          frame = await this.readPhoto(file.fd, true, () => isCancelled());
+        }
+      }
+      if (isCancelled() || this.stagePhotoId === targetId) return false;
+      if (raw && frame.displayPixels) {
+        rotation = await rawPreviewRotation(file.fd, frame.displayPixels, frame.width, frame.height);
+      }
+      if (isCancelled() || this.stagePhotoId === targetId) return false;
+      const buf = frame.displayPixels ?? frame.pixels;
+      if (raw && !frame.displayPixels) return false;
+      const original = orientedPixelMap(buf, frame.width, frame.height, rotation);
+      if (isHardStale() || this.stagePhotoId === targetId || this.photoCache.has(targetId)) {
+        original.release();
+        return false;
+      }
+      const liveItem = this.batchItems.find((entry: BatchPhotoState) => entry.id === targetId);
+      if (!liveItem) {
+        original.release();
+        return false;
+      }
+      liveItem.linear = raw;
+      liveItem.widthPx = frame.width;
+      liveItem.heightPx = frame.height;
+      liveItem.rawRotation = rotation;
+      liveItem.failedLoad = false;
+      liveItem.warning = frame.warning ?? '';
+      this.applyPendingCropIfNeeded(liveItem, frame.width, frame.height, rotation);
+      if (!this.baseThumbs.has(targetId)) {
+        const thumb = this.scaleThumbFromPixelMap(original, 200);
+        if (thumb) this.setThumb(this.baseThumbs, targetId, thumb);
+      }
+      const entry: CachedPhotoEntry = {
+        id: targetId,
+        uri: targetUri,
+        input: frame.pixels,
+        linear: raw,
+        widthPx: frame.width,
+        heightPx: frame.height,
+        rawRotation: rotation,
+        warning: liveItem.warning,
+        original,
+        croppedOriginalKey: '',
+        previewKey: '',
+        croppedPreviewKey: '',
+        tonedFullKey: '',
+        croppedTonedKey: '',
+        framedKey: '',
+        estimatedBytes: 0
+      };
+      entry.estimatedBytes = this.estimateEntryBytes(entry);
+      this.stashEntryIntoCache(entry, this.stagePhotoId);
+      AppLog.record('precompute decode id=' + targetId + ' raw=' + raw + ' ms=' + (Date.now() - started));
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      try { if (file) fs.closeSync(file); } catch (_) {}
+      if (operation) {
+        nativeEngine.endOperation(operation);
+        if (this.decodeOperations.get(targetId) === operation) {
+          this.decodeOperations.delete(targetId);
+        }
+      }
+    }
+  }
+
+  private startPrecomputeFilmRender(item: BatchPhotoState, gen: number): Promise<boolean> {
+    const targetId = item.id;
+    const entry = this.photoCache.get(targetId);
+    if (!entry || !hasBatchMaterials(item) || !this.assets) return Promise.resolve(false);
+    const wantRenderKey = renderCacheKey(item.film, item.paper, item.values);
+    if (!wantRenderKey || (entry.preview && entry.previewKey === wantRenderKey)) {
+      return Promise.resolve(true);
+    }
+
+    const started = Date.now();
+    const inputCopy = entry.input.slice(0);
+    const width = entry.widthPx;
+    const height = entry.heightPx;
+    const linear = entry.linear;
+    const rotation = entry.rawRotation;
+    const params = this.paramsFor(item.film, item.paper, linear, item.values);
+    const operation = nativeEngine.beginOperation();
+    const dirSnapshot = this.browseDirection;
+
+    this.renderPrecomputeActiveId = targetId;
+    this.renderPrecomputeTargetKey = wantRenderKey;
+    this.renderPrecomputeOperation = operation;
+
+    const promise = (async (): Promise<boolean> => {
+      try {
+        const noTone: number[] = [];
+        const task = new taskpool.Task(
+          renderPixels,
+          this.assets,
+          inputCopy,
+          width,
+          height,
+          params,
+          linear,
+          rotation,
+          fullPhoto(),
+          operation,
+          true,
+          noTone,
+          true
+        );
+        task.setTransferList([inputCopy]);
+        const rendered = await taskpool.execute(task, taskpool.Priority.LOW) as image.PixelMap;
+        const liveEntry = this.photoCache.get(targetId);
+        const liveItem = this.batchItems.find((e: BatchPhotoState) => e.id === targetId);
+        const currentRenderKey = liveItem && hasBatchMaterials(liveItem)
+          ? renderCacheKey(liveItem.film, liveItem.paper, liveItem.values)
+          : '';
+        if (!this.editorActive || this.exportModalOpen || !!this.exportAttempt ||
+          !liveEntry || !liveItem || this.stagePhotoId === targetId || currentRenderKey !== wantRenderKey) {
+          rendered.release();
+          return false;
+        }
+        liveEntry.preview?.release();
+        liveEntry.croppedPreview?.release();
+        liveEntry.croppedPreview = undefined;
+        liveEntry.croppedPreviewKey = '';
+        liveEntry.preview = rendered;
+        liveEntry.previewKey = wantRenderKey;
+        if (liveEntry.tonedFull && !liveEntry.tonedFullKey.startsWith(wantRenderKey + '|')) {
+          liveEntry.tonedFull.release();
+          liveEntry.tonedFull = undefined;
+          liveEntry.tonedFullKey = '';
+          liveEntry.croppedToned?.release();
+          liveEntry.croppedToned = undefined;
+          liveEntry.croppedTonedKey = '';
+        }
+        if (liveEntry.framed && !liveEntry.framedKey.startsWith(wantRenderKey + '|')) {
+          liveEntry.framed.release();
+          liveEntry.framed = undefined;
+          liveEntry.framedKey = '';
+        }
+        liveEntry.estimatedBytes = this.estimateEntryBytes(liveEntry);
+        this.photoCacheLru.updateBytes(targetId, liveEntry.estimatedBytes);
+        this.evictPhotoCacheIfNeeded(targetId);
+        const expected = this.expectedKeysForItem(liveItem);
+        if (expected.geometryKey === 'full' && !expected.tonedFullKey && !expected.framedKey &&
+          liveItem.pendingCropRatio.length === 0) {
+          this.updatePrecomputedLookThumb(liveItem, liveEntry, expected);
+        }
+        AppLog.record('precompute render id=' + targetId + ' dir=' + dirSnapshot + ' ms=' + (Date.now() - started));
+        return true;
+      } catch (_) {
+        return false;
+      } finally {
+        nativeEngine.endOperation(operation);
+        if (this.renderPrecomputeOperation === operation) this.renderPrecomputeOperation = 0;
+        if (this.renderPrecomputeActiveId === targetId) {
+          this.renderPrecomputeActiveId = '';
+          this.renderPrecomputeTargetKey = '';
+          this.renderPrecomputePromise = undefined;
+        }
+        if (gen === this.preloadGen) this.queueBatchPrecomputePump(gen);
+      }
+    })();
+
+    this.renderPrecomputePromise = promise;
+    return promise;
+  }
+
+  private async precomputePostProcess(item: BatchPhotoState, gen: number): Promise<void> {
+    const targetId = item.id;
+    if (this.postProcessInFlight.has(targetId)) return;
+    this.postProcessInFlight.add(targetId);
+    const started = Date.now();
+    try {
+      let entry = this.photoCache.get(targetId);
+      let liveItem = this.batchItems.find((e: BatchPhotoState) => e.id === targetId);
+      if (gen !== this.preloadGen || !this.editorActive || !entry || !liveItem || this.stagePhotoId === targetId) {
+        return;
+      }
+      this.applyPendingCropIfNeeded(liveItem, entry.widthPx, entry.heightPx, entry.rawRotation);
+      let expected = this.expectedKeysForItem(liveItem);
+      if (expected.renderKey && (!entry.preview || entry.previewKey !== expected.renderKey)) {
+        return;
+      }
+
+      // Async tone pass on taskpool (uses detached ArrayBuffer copy, zero PixelMap race).
+      if (expected.tonedFullKey && (!entry.tonedFull || entry.tonedFullKey !== expected.tonedFullKey)) {
+        const toneSource = expected.renderKey ? entry.preview : entry.original;
+        if (!toneSource) return;
+        const sentTone = liveItem.tone.slice();
+        const sentToneFullKey = expected.tonedFullKey;
+        const nextToned = await this.renderToneOnPixelMap(toneSource, sentTone, taskpool.Priority.LOW);
+        entry = this.photoCache.get(targetId);
+        liveItem = this.batchItems.find((e: BatchPhotoState) => e.id === targetId);
+        if (gen !== this.preloadGen || !this.editorActive || !entry || !liveItem || this.stagePhotoId === targetId) {
+          nextToned.release();
+          return;
+        }
+        expected = this.expectedKeysForItem(liveItem);
+        if (expected.tonedFullKey !== sentToneFullKey) {
+          nextToned.release();
+          return;
+        }
+        entry.tonedFull?.release();
+        entry.croppedToned?.release();
+        entry.croppedToned = undefined;
+        entry.croppedTonedKey = '';
+        entry.tonedFull = nextToned;
+        entry.tonedFullKey = sentToneFullKey;
+      }
+
+      // Async border overlay load if needed.
+      const border = this.borders.find((b: FrameBorder) => b.id === liveItem!.borderId) ?? NO_FRAME;
+      let overlay: image.PixelMap | undefined = border.width > 0 ? this.borderOverlayCache.get(border.id) : undefined;
+      if (expected.framedKey && border.width > 0 && !overlay) {
+        overlay = await this.getOrLoadBorderOverlay(border);
+        entry = this.photoCache.get(targetId);
+        liveItem = this.batchItems.find((e: BatchPhotoState) => e.id === targetId);
+        if (gen !== this.preloadGen || !this.editorActive || !entry || !liveItem || this.stagePhotoId === targetId) {
+          return;
+        }
+        expected = this.expectedKeysForItem(liveItem);
+        if (expected.renderKey && (!entry.preview || entry.previewKey !== expected.renderKey)) return;
+        if (expected.tonedFullKey && (!entry.tonedFull || entry.tonedFullKey !== expected.tonedFullKey)) return;
+      }
+
+      // Guard against foreground busy before lightweight Canvas crop/border composition.
+      if (gen !== this.preloadGen || this.busy || this.rendering || this.toneDragging ||
+        this.exportModalOpen || !!this.exportAttempt) {
+        return;
+      }
+
+      const geomKey = expected.geometryKey;
+      if (geomKey === 'full') {
+        entry.croppedOriginal?.release();
+        entry.croppedOriginal = undefined;
+        entry.croppedOriginalKey = '';
+        entry.croppedPreview?.release();
+        entry.croppedPreview = undefined;
+        entry.croppedPreviewKey = '';
+        entry.croppedToned?.release();
+        entry.croppedToned = undefined;
+        entry.croppedTonedKey = '';
+      } else {
+        if (!entry.croppedOriginal || entry.croppedOriginalKey !== geomKey) {
+          entry.croppedOriginal?.release();
+          entry.croppedOriginal = editedPhoto(entry.original, liveItem.geometry);
+          entry.croppedOriginalKey = entry.croppedOriginal ? geomKey : '';
+        }
+        if (expected.renderKey && entry.preview &&
+          (!entry.croppedPreview || entry.croppedPreviewKey !== (expected.renderKey + '|' + geomKey))) {
+          entry.croppedPreview?.release();
+          entry.croppedPreview = editedPhoto(entry.preview, liveItem.geometry);
+          entry.croppedPreviewKey = entry.croppedPreview ? (expected.renderKey + '|' + geomKey) : '';
+        }
+        if (expected.tonedFullKey && entry.tonedFull &&
+          (!entry.croppedToned || entry.croppedTonedKey !== (expected.tonedFullKey + '|' + geomKey))) {
+          entry.croppedToned?.release();
+          entry.croppedToned = editedPhoto(entry.tonedFull, liveItem.geometry);
+          entry.croppedTonedKey = entry.croppedToned ? (expected.tonedFullKey + '|' + geomKey) : '';
+        }
+      }
+
+      if (!expected.framedKey) {
+        entry.framed?.release();
+        entry.framed = undefined;
+        entry.framedKey = '';
+      } else if (!entry.framed || entry.framedKey !== expected.framedKey) {
+        const liveBorder = this.borders.find((b: FrameBorder) => b.id === liveItem!.borderId) ?? NO_FRAME;
+        const liveOverlay = liveBorder.width > 0 ? (this.borderOverlayCache.get(liveBorder.id) ?? overlay) : undefined;
+        if (liveBorder.id && (liveBorder.width === 0 || liveOverlay)) {
+          const framing = liveItem.borderFramings.get(this.framingKey(liveBorder, liveItem.geometry.angle));
+          const fullMap = entry.tonedFull ?? entry.preview ?? entry.original;
+          const baseMap = entry.croppedToned ?? entry.tonedFull ?? entry.croppedPreview ?? entry.preview ??
+            entry.croppedOriginal ?? entry.original;
+          const borderFilmName = this.borderFilm(expected.renderKey ? liveItem.film : '');
+          const nextFramed = composeBorder(framing ? fullMap : baseMap, liveBorder, liveOverlay,
+            borderFilmName, 0, framing);
+          entry.framed?.release();
+          entry.framed = nextFramed;
+          entry.framedKey = expected.framedKey;
+        }
+      }
+
+      entry.estimatedBytes = this.estimateEntryBytes(entry);
+      this.photoCacheLru.updateBytes(targetId, entry.estimatedBytes);
+      this.evictPhotoCacheIfNeeded(targetId);
+      this.updatePrecomputedLookThumb(liveItem, entry, expected);
+      AppLog.record('precompute ready id=' + targetId + ' render=' + (expected.renderKey.length > 0) +
+        ' tone=' + (expected.tonedFullKey.length > 0) + ' framed=' + (expected.framedKey.length > 0) +
+        ' ms=' + (Date.now() - started));
+    } catch (_) {
+      // Best-effort background precomputation; foreground switch will compute if missed.
+    } finally {
+      this.postProcessInFlight.delete(targetId);
+      if (gen === this.preloadGen) this.queueBatchPrecomputePump(gen);
+    }
+  }
+
+  private getItemThumb(id: string): image.PixelMap | undefined {
+    return this.lookThumbs.get(id) ?? this.baseThumbs.get(id);
+  }
+
+  private setThumb(map: Map<string, image.PixelMap>, id: string, next: image.PixelMap | undefined): void {
+    const prev = map.get(id);
+    if (prev && prev !== next) prev.release();
+    if (next) map.set(id, next);
+    else map.delete(id);
+    this.thumbRevision++;
+  }
+
+  private invalidateLookThumb(id: string): void {
+    const prev = this.lookThumbs.get(id);
+    if (!prev) return;
+    this.lookThumbs.delete(id);
+    prev.release();
+    this.thumbRevision++;
+  }
+
+  private clearItemThumbs(id: string): void {
+    const base = this.baseThumbs.get(id);
+    if (base) {
+      this.baseThumbs.delete(id);
+      base.release();
+    }
+    const look = this.lookThumbs.get(id);
+    if (look) {
+      this.lookThumbs.delete(id);
+      look.release();
+    }
+    this.thumbRevision++;
+  }
+
+  private clearAllThumbs(): void {
+    this.thumbQueueGen++;
+    this.baseThumbs.forEach((map: image.PixelMap) => map.release());
+    this.lookThumbs.forEach((map: image.PixelMap) => map.release());
+    this.baseThumbs.clear();
+    this.lookThumbs.clear();
+    this.thumbRevision++;
+  }
+
+  private scaleThumbFromPixelMap(source: image.PixelMap, maxEdge: number = 200): image.PixelMap | undefined {
+    try {
+      const size = source.getImageInfoSync().size;
+      if (!size.width || !size.height) return undefined;
+      const scale = Math.min(1, maxEdge / Math.max(size.width, size.height));
+      const width = Math.max(1, Math.round(size.width * scale));
+      const height = Math.max(1, Math.round(size.height * scale));
+      const thumb = image.createPixelMapSync({
+        size: { width, height }, editable: true, pixelFormat: image.PixelMapFormat.RGBA_8888
+      });
+      try {
+        const sampling = new drawing.SamplingOptions(drawing.FilterMode.FILTER_MODE_LINEAR);
+        new drawing.Canvas(thumb).drawImageRect(source, { left: 0, top: 0, right: width, bottom: height }, sampling);
+        return thumb;
+      } catch (_) {
+        thumb.release();
+        return undefined;
+      }
+    } catch (_) {
+      return undefined;
+    }
+  }
+
+  private updateActiveLookThumb(): void {
+    const active = this.activeItem();
+    if (!active) return;
+    if (!hasBatchMaterials(active) && !this.hasGeometry() && !this.borderId && !hasToneAdjustments(this.tone)) {
+      this.invalidateLookThumb(active.id);
+      return;
+    }
+    const source = this.printMap();
+    if (!source) return;
+    const scaled = this.scaleThumbFromPixelMap(source, 200);
+    if (scaled) this.setThumb(this.lookThumbs, active.id, scaled);
+  }
+
+  private async enqueueThumbs(items: BatchPhotoState[], resetQueue: boolean = false): Promise<void> {
+    if (resetQueue) this.thumbQueueGen++;
+    const gen = this.thumbQueueGen;
+    for (const item of items) {
+      if (gen !== this.thumbQueueGen || !this.editorActive) return;
+      if (this.baseThumbs.has(item.id) || item.failedLoad) continue;
+      if (this.exportModalOpen) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 150));
+        if (gen !== this.thumbQueueGen || !this.editorActive) return;
+      }
+      const thumb = await this.readThumbFromUri(item.uri);
+      if (gen !== this.thumbQueueGen || !this.editorActive) {
+        thumb?.release();
+        return;
+      }
+      if (thumb) {
+        if (this.batchItems.some((entry: BatchPhotoState) => entry.id === item.id)) {
+          this.setThumb(this.baseThumbs, item.id, thumb);
+        } else {
+          thumb.release();
+        }
+      }
+    }
+  }
 
   @State private borderId: string = '';
   @State private borderLoading: boolean = false;
@@ -509,12 +1665,33 @@ struct Index {
 
   private hasGeometry(): boolean { return this.geometry.angle !== 0 || hasCrop(this.geometry); }
 
+  private untonedFull(): image.PixelMap | undefined {
+    return this.preview ?? this.original;
+  }
+
+  private untonedDisplayBase(): image.PixelMap | undefined {
+    return this.croppedPreview ?? this.preview ?? this.croppedOriginal ?? this.original;
+  }
+
+  private effectiveFull(): image.PixelMap | undefined {
+    return this.tonedFull ?? this.preview ?? this.original;
+  }
+
   private printMap(): image.PixelMap | undefined {
     return this.framed ?? this.borderBase();
   }
 
   private displayedPhoto(): image.PixelMap | undefined {
-    return this.compare ? this.croppedOriginal ?? this.original : this.printMap();
+    if (this.compare) return this.croppedOriginal ?? this.original;
+    if (this.toneDragging && !this.framed) return this.untonedDisplayBase();
+    return this.printMap();
+  }
+
+  private activeColorFilter(): ColorFilter {
+    if (!this.compare && this.toneDragging && !this.framed && hasToneAdjustments(this.tone)) {
+      return new ColorFilter(buildToneColorMatrix(this.tone[0], this.tone[1], this.tone[2], 1));
+    }
+    return IDENTITY_COLOR_FILTER;
   }
 
   private applyGeometry(next: PhotoGeometry): void {
@@ -529,18 +1706,25 @@ struct Index {
     }
     let original: image.PixelMap | undefined;
     let preview: image.PixelMap | undefined;
+    let tonedCropped: image.PixelMap | undefined;
     try {
       original = editedPhoto(this.original, next);
       if (this.preview) preview = editedPhoto(this.preview, next);
-      this.replaceFrame(preview ?? this.preview ?? original ?? this.original, this.preview ?? this.original,
-        this.goodFilm, false);
+      if (this.tonedFull) tonedCropped = editedPhoto(this.tonedFull, next);
+      const nextFull = this.tonedFull ?? this.preview ?? this.original;
+      const nextBase = tonedCropped ?? this.tonedFull ?? preview ?? this.preview ?? original ?? this.original;
+      this.replaceFrame(nextBase, nextFull, this.goodFilm, false);
       this.borderFramings.clear();
       const oldOriginal = this.croppedOriginal;
       const oldPreview = this.croppedPreview;
+      const oldCroppedToned = this.croppedToned;
       this.croppedOriginal = original;
       this.croppedPreview = preview;
+      this.croppedToned = tonedCropped;
       this.borderSourceRevision++;
       this.geometry = next;
+      this.stageGeometryKey = geometryCacheKey(next);
+      this.stageFramedKey = this.currentStageFramedKey();
       this.compare = false;
       this.resetZoom();
       this.dirty = true;
@@ -548,10 +1732,23 @@ struct Index {
       this.message = '';
       oldOriginal?.release();
       oldPreview?.release();
+      oldCroppedToned?.release();
+      const active = this.activeItem();
+      if (active && active.uri === this.sourceUri) {
+        active.geometry = clonePhotoGeometry(next);
+        active.pendingCropRatio = '';
+        active.borderFramings.clear();
+        active.dirty = true;
+        active.exported = false;
+        this.bumpBatch();
+        this.updateActiveLookThumb();
+      }
       AppLog.record('composition applied ' + this.displayedWidth() + 'x' + this.displayedHeight());
+      if (this.isBatch()) this.scheduleBatchPreload(260);
     } catch (err) {
       original?.release();
       preview?.release();
+      tonedCropped?.release();
       AppLog.failure('composition', err as BusinessError);
       this.cropOpen = false;
       this.message = '裁切或旋转失败，请重试';
@@ -562,16 +1759,20 @@ struct Index {
     this.cropOpen = false;
     this.framingOpen = false;
     this.geometry = fullPhoto();
+    this.stageGeometryKey = 'full';
     const croppedOriginal = this.croppedOriginal;
     const croppedPreview = this.croppedPreview;
+    const croppedToned = this.croppedToned;
     this.croppedOriginal = undefined;
     this.croppedPreview = undefined;
+    this.croppedToned = undefined;
     croppedOriginal?.release();
     croppedPreview?.release();
+    croppedToned?.release();
   }
 
   private borderBase(): image.PixelMap | undefined {
-    return this.croppedPreview ?? this.preview ?? this.croppedOriginal ?? this.original;
+    return this.croppedToned ?? this.tonedFull ?? this.croppedPreview ?? this.preview ?? this.croppedOriginal ?? this.original;
   }
 
   private currentBorder(): FrameBorder {
@@ -602,7 +1803,7 @@ struct Index {
   }
 
   private defaultFraming(): PhotoGeometry {
-    const source = this.preview ?? this.original;
+    const source = this.effectiveFull();
     const size = source!.getImageInfoSync().size;
     const aspect = this.geometry.angle % 180 === 0 ? size.width / size.height : size.height / size.width;
     return centeredBorderFraming(this.geometry, borderAperture(this.currentBorder()), aspect);
@@ -614,18 +1815,29 @@ struct Index {
     old?.release();
   }
 
+  private currentStageFramedKey(): string {
+    if (!this.borderId) return '';
+    const baseKey = (this.tonedFull && this.stageToneKey)
+      ? this.stageToneKey
+      : (this.preview && this.stagePreviewKey ? this.stagePreviewKey : 'orig');
+    const borderFilmName = this.borderFilm(this.preview ? this.goodFilm : '');
+    const fKey = framingCacheKey(this.borderId, this.geometry.angle, this.borderFramings);
+    return framedCacheKey(baseKey, geometryCacheKey(this.geometry), this.borderId, borderFilmName, fKey);
+  }
+
   private replaceFrame(photo: image.PixelMap, full: image.PixelMap, film: string,
     useSavedFraming: boolean = true): void {
     const border = this.currentBorder();
     const framing = useSavedFraming ? this.framingFor(border) : undefined;
     this.setFramed(border.id ? composeBorder(framing ? full : photo, border, this.borderOverlay,
       this.borderFilm(film), 0, framing) : undefined);
+    this.stageFramedKey = this.framed ? this.currentStageFramedKey() : '';
   }
 
   private applyBorderFraming(next: PhotoGeometry): void {
     const border = this.currentBorder();
     const photo = this.borderBase();
-    const full = this.preview ?? this.original;
+    const full = this.effectiveFull();
     if (!photo || !full || !borderAperture(border)) return;
     const initial = this.defaultFraming();
     const isDefault = Math.abs(next.left - initial.left) < 1e-6 && Math.abs(next.right - initial.right) < 1e-6 &&
@@ -639,12 +1851,25 @@ struct Index {
         this.borderFilm(this.goodFilm), 0, isDefault ? undefined : framing));
       if (isDefault) this.borderFramings.delete(key);
       else this.borderFramings.set(key, framing);
+      this.stageFramedKey = this.framed ? this.currentStageFramedKey() : '';
       this.borderSourceRevision++;
       this.dirty = true;
       this.resetZoom();
       this.message = '';
       this.framingOpen = false;
+      const active = this.activeItem();
+      if (active && active.uri === this.sourceUri) {
+        active.borderFramings.clear();
+        this.borderFramings.forEach((value: BorderFraming, mapKey: string) => {
+          active.borderFramings.set(mapKey, value);
+        });
+        active.dirty = true;
+        active.exported = false;
+        this.bumpBatch();
+        this.updateActiveLookThumb();
+      }
       AppLog.record('border framing applied ' + border.id);
+      if (this.isBatch()) this.scheduleBatchPreload(260);
     } catch (err) {
       AppLog.failure('border framing', err as BusinessError);
       this.framingOpen = false;
@@ -656,103 +1881,145 @@ struct Index {
     this.borderRequest++;
     this.borderLoading = false;
     this.borderId = '';
+    this.stageFramedKey = '';
     this.borderFramings.clear();
     const framed = this.framed;
     this.framed = undefined;
     framed?.release();
-    this.borderOverlay?.release();
     this.borderOverlay = undefined;
   }
 
   private async chooseBorder(border: FrameBorder): Promise<void> {
     if (this.busy || !this.original) return;
     if (!this.borderLoading && border.id === this.borderId) return;
+    this.cancelBatchPreload();
     const request = ++this.borderRequest;
     this.borderLoading = true;
-    let overlay: image.PixelMap | undefined;
     try {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      overlay = await loadBorderOverlay(context.resourceManager, border);
+      const overlay = await this.getOrLoadBorderOverlay(border);
       const framing = this.framingFor(border);
-      const photo = framing ? this.preview ?? this.original : this.borderBase();
+      const photo = framing ? this.effectiveFull() : this.borderBase();
       if (!photo || request !== this.borderRequest || !this.editorActive) return;
       const next = border.id ? composeBorder(photo, border, overlay, this.borderFilm(this.goodFilm), 0, framing) :
         undefined;
       const old = this.framed;
-      const oldOverlay = this.borderOverlay;
       this.framed = next;
       this.borderOverlay = overlay;
-      overlay = undefined;
       this.borderId = border.id;
+      this.stageFramedKey = this.framed ? this.currentStageFramedKey() : '';
       this.compare = false;
       this.resetZoom();
       this.dirty = true;
       if (!this.rendering) this.message = '';
       old?.release();
-      oldOverlay?.release();
+      const active = this.activeItem();
+      if (active && active.uri === this.sourceUri) {
+        active.borderId = border.id;
+        active.dirty = this.dirty;
+        active.exported = false;
+        if (this.isBatch() && this.syncAll) {
+          for (let i = 0; i < this.batchItems.length; i++) {
+            if (i !== this.activeIndex && applyBorderToItem(this.batchItems[i], border.id)) {
+              this.invalidateLookThumb(this.batchItems[i].id);
+              this.invalidateCachedDerived(this.batchItems[i].id, false, true);
+            }
+          }
+        }
+        this.bumpBatch();
+        this.updateActiveLookThumb();
+      }
       AppLog.record('border selected ' + (border.id || 'none') + ' ' + this.displayedWidth() + 'x' + this.displayedHeight());
+      if (this.isBatch()) this.scheduleBatchPreload(260);
     } catch (err) {
       if (request === this.borderRequest) {
         AppLog.failure('border', err as BusinessError);
         this.message = '边框生成失败，请重试';
       }
     } finally {
-      overlay?.release();
       if (request === this.borderRequest) this.borderLoading = false;
     }
   }
 
   @State private choosingPhoto: boolean = false;
 
-  private choosePhoto(recipe?: HomeRecipe): void {
-    if ((this.busy && !this.importing) || !this.assets) return;
+  private pickerRecipeLabel(): string {
+    if (!this.pendingRecipe) return '';
+    return this.pendingRecipe.filmName + ' × ' + this.pendingRecipe.paperName;
+  }
+
+  private choosePhoto(recipe?: HomeRecipe, append: boolean = false): void {
+    if ((this.busy && !this.importing) || this.exportModalOpen || !this.assets) return;
+    if (append && this.batchItems.length >= BATCH_MAX_PHOTOS) {
+      this.message = '单组最多 ' + BATCH_MAX_PHOTOS + ' 张照片';
+      return;
+    }
     this.stopImport();
+    this.cancelBatchPreload();
+    this.pickerAppendMode = append;
+    this.pickerMaxCount = append ? Math.max(1, BATCH_MAX_PHOTOS - this.batchItems.length) : BATCH_MAX_PHOTOS;
     this.pendingRecipe = recipe;
     this.choosingPhoto = true;
   }
 
   private cancelPhoto(): void {
     this.pendingRecipe = undefined;
+    this.pickerAppendMode = false;
     this.choosingPhoto = false;
   }
 
-  private async confirmPhoto(uri: string): Promise<void> {
+  private async confirmPhotos(uris: string[]): Promise<void> {
     const recipe = this.pendingRecipe;
+    const append = this.pickerAppendMode;
     this.cancelPhoto();
-    this.requestPhoto(uri, recipe);
+    if (uris.length === 0) return;
+    if (append && this.batchItems.length > 0) {
+      this.appendUrisToBatch(uris);
+    } else {
+      this.requestPhotos(uris, recipe);
+    }
   }
 
-  private async chooseFile(): Promise<void> {
-    if ((this.busy && !this.importing) || !this.assets) return;
+  private async chooseFile(append: boolean = false): Promise<void> {
+    if ((this.busy && !this.importing) || this.exportModalOpen || !this.assets) return;
+    if (append && this.batchItems.length >= BATCH_MAX_PHOTOS) {
+      this.message = '单组最多 ' + BATCH_MAX_PHOTOS + ' 张照片';
+      return;
+    }
     this.stopImport();
+    this.cancelBatchPreload();
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const options = new picker.DocumentSelectOptions();
-      options.maxSelectNumber = 1;
+      options.maxSelectNumber = append ? Math.max(1, BATCH_MAX_PHOTOS - this.batchItems.length) : BATCH_MAX_PHOTOS;
       const uris = await new picker.DocumentViewPicker(context).select(options);
-      if (this.editorActive && uris.length > 0) this.requestPhoto(uris[0]);
+      if (this.editorActive && uris.length > 0) {
+        if (append && this.batchItems.length > 0) this.appendUrisToBatch(uris);
+        else this.requestPhotos(uris);
+      }
     } catch (err) {
       AppLog.failure('file picker', err as BusinessError);
       this.message = '无法打开文件选择器，请重试';
     }
   }
 
-  private requestPhoto(uri: string, recipe?: HomeRecipe): void {
-    if (this.original && (this.dirty || this.rendering || !this.matched || this.borderLoading)) {
-      this.replacementUri = uri;
+  private requestPhotos(uris: string[], recipe?: HomeRecipe): void {
+    const hasUnsaved = countUnsavedPhotos(this.batchItems) > 0 || this.dirty || this.rendering ||
+      (!!this.original && !this.matched) || this.borderLoading;
+    if ((this.original || this.batchItems.length > 0) && hasUnsaved) {
+      this.replacementUris = uris.slice();
       this.replacementRecipe = recipe;
       this.replaceDialog.open();
     } else {
-      this.open(uri, recipe);
+      void this.openBatch(uris, recipe);
     }
   }
 
   private finishReplacement(replace: boolean): void {
-    const uri = this.replacementUri;
+    const uris = this.replacementUris.slice();
     const recipe = this.replacementRecipe;
-    this.replacementUri = '';
+    this.replacementUris = [];
     this.replacementRecipe = undefined;
-    if (replace && uri) this.open(uri, recipe);
+    if (replace && uris.length > 0) void this.openBatch(uris, recipe);
   }
 
   private currentImport(revision: number): boolean {
@@ -769,36 +2036,534 @@ struct Index {
     AppLog.record('import cancelled');
   }
 
-  private async open(uri: string, recipe?: HomeRecipe): Promise<void> {
-    if (this.busy || !this.assets) return;
-    const revision = ++this.importRevision;
-    this.stopPreview(true);
+  private releaseStageMaps(): void {
+    const prevOriginal = this.original;
+    const prevPreview = this.preview;
+    const prevCropOriginal = this.croppedOriginal;
+    const prevCropPreview = this.croppedPreview;
+    const prevTonedFull = this.tonedFull;
+    const prevCroppedToned = this.croppedToned;
+    const prevFramed = this.framed;
+    this.stagePhotoId = '';
+    this.stageGeometryKey = 'full';
+    this.stagePreviewKey = '';
+    this.stageToneKey = '';
+    this.stageFramedKey = '';
+    this.toneVersion++;
+    this.toneDragging = false;
+    this.toneRendering = false;
+    this.original = undefined;
+    this.preview = undefined;
+    this.croppedOriginal = undefined;
+    this.croppedPreview = undefined;
+    this.tonedFull = undefined;
+    this.croppedToned = undefined;
+    this.framed = undefined;
+    this.borderOverlay = undefined;
+    this.input = undefined;
+    prevFramed?.release();
+    prevCroppedToned?.release();
+    prevTonedFull?.release();
+    prevCropPreview?.release();
+    prevCropOriginal?.release();
+    prevPreview?.release();
+    prevOriginal?.release();
+  }
+
+  private async openBatch(uris: string[], recipe?: HomeRecipe): Promise<void> {
+    if (!this.assets || uris.length === 0) return;
+    if (recipe && (!this.films.some((stock: Stock) => stock.id === recipe.film) ||
+      !this.papers.some((stock: Stock) => stock.id === recipe.paper))) {
+      this.message = '卡片材料不存在';
+      return;
+    }
+    const merged = mergeBatchUris([], uris, BATCH_MAX_PHOTOS);
+    if (merged.added.length === 0) return;
+
+    this.clearTransientMessageTimer();
+    this.stopImport();
+    this.cancelRawPredecode();
+    this.stopPreview(false);
     this.borderRequest++;
     this.borderLoading = false;
+    this.hideFan();
+    this.overviewOpen = false;
+    this.syncSheetOpen = false;
+    this.exportModalOpen = false;
+    this.cropOpen = false;
+    this.framingOpen = false;
+    this.clearAllPhotoCache();
+    this.releaseStageMaps();
+    this.clearAllThumbs();
+
+    const recipeMonochrome = recipe ? this.filmProfile(recipe.film).monochrome : false;
+    const items: BatchPhotoState[] = [];
+    for (const uri of merged.added) {
+      let name = 'photo';
+      try { name = new fileUri.FileUri(uri).name; } catch (_) {}
+      items.push(createBatchPhoto(
+        'p-' + (++this.batchSequence),
+        uri,
+        name,
+        DEFAULT_PAPER,
+        recipe?.film,
+        recipe?.paper,
+        recipeMonochrome
+      ));
+    }
+
+    this.batchItems = items;
+    this.activeIndex = 0;
+    this.previousActiveIndex = -1;
+    this.browseDirection = 0;
+    this.recentPhotoId = '';
+    this.syncAll = true;
+    this.bumpBatch();
+    if (recipe) AppLog.record('home recipe batch ' + recipe.id + ' count=' + items.length);
+    if (items.length > 1) void this.enqueueThumbs(items.slice(1), true);
+    await this.loadActiveBatchItem(
+      0,
+      merged.truncatedCount > 0 ? '单次最多导入 ' + BATCH_MAX_PHOTOS + ' 张，超出部分未导入' : '',
+      true
+    );
+  }
+
+  private appendUrisToBatch(uris: string[]): void {
+    const existing = this.batchItems.map((item: BatchPhotoState) => item.uri);
+    const merged = mergeBatchUris(existing, uris, BATCH_MAX_PHOTOS);
+    if (merged.added.length === 0) {
+      if (merged.truncatedCount > 0) this.message = '单组最多 ' + BATCH_MAX_PHOTOS + ' 张照片';
+      else if (merged.duplicateCount > 0) this.message = '所选照片已在当前组中';
+      return;
+    }
+    const active = this.activeItem();
+    const inheritMaterials = this.syncAll && !!active && hasBatchMaterials(active);
+    const inheritTone = this.syncAll && !!active && hasBatchTone(active);
+    const inheritBorder = this.syncAll && !!active ? active.borderId : '';
+    const addedItems: BatchPhotoState[] = [];
+    for (const uri of merged.added) {
+      let name = 'photo';
+      try { name = new fileUri.FileUri(uri).name; } catch (_) {}
+      const item = createBatchPhoto('p-' + (++this.batchSequence), uri, name, DEFAULT_PAPER);
+      if (inheritMaterials && active) {
+        item.film = active.film;
+        item.paper = active.paper;
+        item.lastColorPaper = active.lastColorPaper;
+        item.values = [0, active.values[1], active.values[2], active.values[3]];
+        item.dirty = true;
+      }
+      if (inheritTone && active) {
+        item.tone = active.tone.slice();
+        item.dirty = true;
+      }
+      if (inheritBorder) {
+        item.borderId = inheritBorder;
+        item.dirty = true;
+      }
+      addedItems.push(item);
+    }
+    this.batchItems = this.batchItems.concat(addedItems);
+    this.bumpBatch();
+    if (active && !this.baseThumbs.has(active.id) && this.original) {
+      const thumb = this.scaleThumbFromPixelMap(this.original, 200);
+      if (thumb) this.setThumb(this.baseThumbs, active.id, thumb);
+    }
+    this.updateActiveLookThumb();
+    void this.enqueueThumbs(addedItems, false);
+    this.scheduleBatchPreload(250);
+
+    const hints: string[] = [];
+    if (merged.duplicateCount > 0) hints.push('已跳过 ' + merged.duplicateCount + ' 张重复照片');
+    if (merged.truncatedCount > 0) hints.push('单组最多 ' + BATCH_MAX_PHOTOS + ' 张');
+    if (hints.length > 0) this.showTransientMessage(hints.join('，'));
+  }
+
+  private async switchToPhoto(index: number): Promise<void> {
+    if (index === this.activeIndex && this.original && this.stagePhotoId === this.batchItems[index]?.id) return;
+    if (index < 0 || index >= this.batchItems.length) return;
+    if (this.exportAttempt || this.exportModalState === 'running' || this.exportModalState === 'waitingGrant') return;
+    await this.loadActiveBatchItem(index);
+  }
+
+  private async restoreCachedBatchItem(
+    index: number,
+    item: BatchPhotoState,
+    cached: CachedPhotoEntry,
+    stashedPrev: CachedPhotoEntry | undefined,
+    revision: number,
+    noticeAfterLoad: string,
+    startedAt: number
+  ): Promise<void> {
+    const targetId = item.id;
+    item.linear = cached.linear;
+    item.widthPx = cached.widthPx;
+    item.heightPx = cached.heightPx;
+    item.rawRotation = cached.rawRotation;
+    item.failedLoad = false;
+    item.warning = cached.warning;
+
+    if (item.pendingCropRatio.length > 0) {
+      const totalRotation = (cached.rawRotation + item.geometry.angle) % 360;
+      const sideways = totalRotation % 180 !== 0;
+      const aspect = sideways ? cached.heightPx / cached.widthPx : cached.widthPx / cached.heightPx;
+      const baseGeom: PhotoGeometry = {
+        angle: item.geometry.angle, ratio: 'free', left: 0, top: 0, right: 1, bottom: 1
+      };
+      item.geometry = selectRatio(baseGeom, item.pendingCropRatio, aspect);
+      item.pendingCropRatio = '';
+    }
+
+    const nextGeometry = clonePhotoGeometry(item.geometry);
+    const wantGeomKey = geometryCacheKey(nextGeometry);
+    const wantRenderKey = hasBatchMaterials(item) ? renderCacheKey(item.film, item.paper, item.values) : '';
+    const wantToneOnlyKey = toneCacheKey(item.tone);
+    const border = this.borders.find((b: FrameBorder) => b.id === item.borderId) ?? NO_FRAME;
+    const wantFramingKey = framingCacheKey(item.borderId, nextGeometry.angle, item.borderFramings);
+
+    let nextCroppedOriginal: image.PixelMap | undefined = undefined;
+    if (wantGeomKey === 'full') {
+      cached.croppedOriginal?.release();
+    } else if (cached.croppedOriginal && cached.croppedOriginalKey === wantGeomKey) {
+      nextCroppedOriginal = cached.croppedOriginal;
+    } else {
+      cached.croppedOriginal?.release();
+      try {
+        nextCroppedOriginal = editedPhoto(cached.original, nextGeometry);
+      } catch (_) {
+        nextCroppedOriginal = undefined;
+      }
+    }
+
+    let nextPreview: image.PixelMap | undefined = undefined;
+    let nextCroppedPreview: image.PixelMap | undefined = undefined;
+    let previewHit = false;
+    if (wantRenderKey && cached.preview && cached.previewKey === wantRenderKey) {
+      previewHit = true;
+      nextPreview = cached.preview;
+      if (wantGeomKey === 'full') {
+        cached.croppedPreview?.release();
+      } else if (cached.croppedPreview && cached.croppedPreviewKey === (wantRenderKey + '|' + wantGeomKey)) {
+        nextCroppedPreview = cached.croppedPreview;
+      } else {
+        cached.croppedPreview?.release();
+        try {
+          nextCroppedPreview = editedPhoto(nextPreview, nextGeometry);
+        } catch (_) {
+          nextCroppedPreview = undefined;
+        }
+      }
+    } else {
+      cached.preview?.release();
+      cached.croppedPreview?.release();
+    }
+
+    const needsRender = wantRenderKey.length > 0 && !previewHit;
+    const baseKey = previewHit ? wantRenderKey : 'orig';
+    const wantFullToneKey = !needsRender ? tonedCacheKey(baseKey, wantToneOnlyKey) : '';
+    let nextTonedFull: image.PixelMap | undefined = undefined;
+    let nextCroppedToned: image.PixelMap | undefined = undefined;
+    let toneHit = false;
+    if (wantFullToneKey && cached.tonedFull && cached.tonedFullKey === wantFullToneKey) {
+      toneHit = true;
+      nextTonedFull = cached.tonedFull;
+      if (wantGeomKey === 'full') {
+        cached.croppedToned?.release();
+      } else if (cached.croppedToned && cached.croppedTonedKey === (wantFullToneKey + '|' + wantGeomKey)) {
+        nextCroppedToned = cached.croppedToned;
+      } else {
+        cached.croppedToned?.release();
+        try {
+          nextCroppedToned = editedPhoto(nextTonedFull, nextGeometry);
+        } catch (_) {
+          nextCroppedToned = undefined;
+        }
+      }
+    } else {
+      cached.tonedFull?.release();
+      cached.croppedToned?.release();
+    }
+
+    const needsTone = !needsRender && wantToneOnlyKey.length > 0 && !toneHit;
+    const frameBaseKey = toneHit ? wantFullToneKey : baseKey;
+    const borderFilmName = this.borderFilm(previewHit ? item.film : '');
+    const wantFramedKey = framedCacheKey(frameBaseKey, wantGeomKey, item.borderId, borderFilmName, wantFramingKey);
+    const cachedOverlay = border.width > 0 ? this.borderOverlayCache.get(border.id) : undefined;
+    if (cachedOverlay) {
+      this.borderOverlayLru.touch(border.id, estimatePixelMapBytes(border.width, border.height));
+    }
+
+    let nextFramed: image.PixelMap | undefined = undefined;
+    let framedHit = false;
+    let needsOverlayLoad = false;
+    if (!item.borderId) {
+      cached.framed?.release();
+    } else if (cached.framed && cached.framedKey === wantFramedKey) {
+      nextFramed = cached.framed;
+      framedHit = true;
+      if (border.width > 0 && !cachedOverlay) needsOverlayLoad = true;
+    } else {
+      cached.framed?.release();
+      if (border.width === 0 || cachedOverlay) {
+        const framing = item.borderFramings.get(this.framingKey(border, nextGeometry.angle));
+        const fullPhotoMap = nextTonedFull ?? nextPreview ?? cached.original;
+        const basePhotoMap = nextCroppedToned ?? nextTonedFull ?? nextCroppedPreview ?? nextPreview ??
+          nextCroppedOriginal ?? cached.original;
+        try {
+          nextFramed = composeBorder(framing ? fullPhotoMap : basePhotoMap, border, cachedOverlay,
+            borderFilmName, 0, framing);
+        } catch (_) {
+          nextFramed = undefined;
+        }
+      } else {
+        needsOverlayLoad = true;
+      }
+    }
+
+    // Stash previous active photo only after target PixelMaps are ready so ArkUI never renders an empty frame.
+    if (stashedPrev) {
+      this.stashEntryIntoCache(stashedPrev, targetId);
+    }
+
+    this.stagePhotoId = targetId;
+    this.stageGeometryKey = wantGeomKey;
+    this.stagePreviewKey = previewHit ? wantRenderKey : '';
+    this.stageToneKey = toneHit ? wantFullToneKey : '';
+    this.stageFramedKey = nextFramed ? wantFramedKey : '';
+    this.activeIndex = index;
+    this.sourceUri = item.uri;
+    this.sourceName = item.name;
+    this.film = item.film;
+    this.paper = item.paper;
+    this.lastColorPaper = item.lastColorPaper;
+    this.values = item.values.slice();
+    this.tone = item.tone.slice();
+    this.goodTone = toneHit ? item.tone.slice() : DEFAULT_TONE_VALUES.slice();
+    this.toneVersion++;
+    this.toneDragging = false;
+    this.toneRendering = false;
+    this.borderId = item.borderId;
+    this.geometry = nextGeometry;
+    this.borderFramings.clear();
+    item.borderFramings.forEach((value: BorderFraming, key: string) => this.borderFramings.set(key, value));
+    if (this.tab === 1 && this.filmProfile(this.film).reversal) this.tab = 0;
+
+    this.input = cached.input;
+    this.linear = cached.linear;
+    this.widthPx = cached.widthPx;
+    this.heightPx = cached.heightPx;
+    this.rawRotation = cached.rawRotation;
+    this.original = cached.original;
+    this.croppedOriginal = nextCroppedOriginal;
+    this.preview = nextPreview;
+    this.croppedPreview = nextCroppedPreview;
+    this.tonedFull = nextTonedFull;
+    this.croppedToned = nextCroppedToned;
+    this.framed = nextFramed;
+    this.borderOverlay = cachedOverlay;
+
+    if (previewHit) {
+      this.goodFilm = item.film;
+      this.goodPaper = item.paper;
+      this.goodValues = item.values.slice();
+      this.matched = true;
+    } else {
+      this.goodFilm = '';
+      this.goodPaper = '';
+      this.goodValues = DEFAULT_BATCH_VALUES.slice();
+      this.matched = !needsRender;
+    }
+    this.retryFilm = '';
+    this.retryPaper = '';
+    this.retryValues = [];
+    this.compare = false;
+    this.resetZoom();
+    this.dirty = item.dirty;
+    this.importing = false;
+    this.busy = false;
+    this.message = noticeAfterLoad || item.warning;
+    this.evictPhotoCacheIfNeeded(targetId);
+
+    if (!this.baseThumbs.has(targetId)) {
+      const thumb = this.scaleThumbFromPixelMap(cached.original, 200);
+      if (thumb) this.setThumb(this.baseThumbs, targetId, thumb);
+    }
+    this.updateMaterialOrderHint();
+    this.borderSourceRevision++;
+    this.bumpBatch();
+    AppLog.record('switch cache hit index=' + index + ' dir=' + this.browseDirection + ' previewHit=' + previewHit +
+      ' toneHit=' + toneHit + ' framedHit=' + framedHit + ' ms=' + (Date.now() - startedAt));
+
+    if (needsOverlayLoad && item.borderId) {
+      const overlay = await this.getOrLoadBorderOverlay(border);
+      if (this.currentImport(revision) && this.stagePhotoId === targetId && this.borderId === item.borderId) {
+        this.borderOverlay = overlay;
+        if (!this.framed && overlay && this.original) {
+          this.replaceFrame(this.borderBase() ?? this.original, this.effectiveFull() ?? this.original,
+            previewHit ? this.film : '');
+          this.borderSourceRevision++;
+        }
+      }
+    }
+
+    if (this.editorActive && this.activeItem()?.id === targetId && this.currentImport(revision)) {
+      if (needsRender) {
+        await this.process(item.dirty);
+        if (this.editorActive && this.activeItem()?.id === targetId && this.currentImport(revision)) {
+          AppLog.record('switch cache settled index=' + index + ' totalMs=' + (Date.now() - startedAt));
+        }
+      } else if (needsTone) {
+        await this.processTone(item.dirty);
+        if (this.editorActive && this.activeItem()?.id === targetId && this.currentImport(revision)) {
+          AppLog.record('switch cache settled index=' + index + ' totalMs=' + (Date.now() - startedAt));
+        }
+      } else {
+        this.updateActiveLookThumb();
+      }
+      if (cached.linear && this.editorActive && this.activeItem()?.id === targetId) {
+        this.scheduleRawPredecode(350);
+      }
+      this.scheduleBatchPreload(120);
+    }
+  }
+
+  private async loadActiveBatchItem(index: number, noticeAfterLoad: string = '',
+    forceClearNative: boolean = false): Promise<void> {
+    if (!this.assets || index < 0 || index >= this.batchItems.length) return;
+    const startedAt = Date.now();
+    const item = this.batchItems[index];
+    const targetId = item.id;
+    const revision = ++this.importRevision;
+    if (!forceClearNative && this.stagePhotoId && this.stagePhotoId !== targetId) {
+      this.browseDirection = resolveBrowseDirection(this.activeIndex, index);
+      this.previousActiveIndex = this.activeIndex;
+      this.recentPhotoId = this.stagePhotoId;
+    } else if (forceClearNative) {
+      this.browseDirection = 0;
+      this.previousActiveIndex = -1;
+      this.recentPhotoId = '';
+    }
+    const wantRenderKey = hasBatchMaterials(item) ? renderCacheKey(item.film, item.paper, item.values) : '';
+    const canJoinRender = this.renderPrecomputeActiveId === targetId &&
+      wantRenderKey.length > 0 &&
+      this.renderPrecomputeTargetKey === wantRenderKey &&
+      !!this.renderPrecomputePromise;
+    const canJoinDecode = this.decodeInFlight.has(targetId);
+    const keepId = (canJoinDecode || canJoinRender) ? targetId : undefined;
+    this.cancelBatchPreload(keepId);
+    this.clearTransientMessageTimer();
+    this.stopPreview(false);
+    this.cancelRawPredecode();
+    this.borderRequest++;
+    this.borderLoading = false;
+    this.hideFan();
+    this.cropOpen = false;
+    this.framingOpen = false;
+
+    // Fast path 0: if target photo is already in cache and its matching film render is in-flight, wait briefly to reuse it.
+    if (canJoinRender && this.renderPrecomputePromise) {
+      const joinRender = this.renderPrecomputePromise;
+      this.rendering = true;
+      this.message = '正在冲印';
+      try {
+        await joinRender;
+      } finally {
+        if (revision === this.importRevision) {
+          this.rendering = false;
+          if (this.message === '正在冲印') this.message = '';
+        }
+      }
+      if (!this.currentImport(revision)) return;
+    }
+
+    const stashedPrev = this.stagePhotoId && this.stagePhotoId !== targetId
+      ? this.buildCurrentStageEntry()
+      : undefined;
+
+    // Fast path 1: immediate memory cache hit (zero re-decode, zero "正在导入" flash).
+    const cachedHit = this.photoCache.get(targetId);
+    if (cachedHit) {
+      this.photoCache.delete(targetId);
+      this.photoCacheLru.remove(targetId);
+      if (!stashedPrev && this.stagePhotoId !== targetId) {
+        this.releaseStageMaps();
+      }
+      await this.restoreCachedBatchItem(index, item, cachedHit, stashedPrev, revision, noticeAfterLoad, startedAt);
+      return;
+    }
+
+    // Stash previous active stage (if valid) before leaving it; otherwise release cleanly.
+    if (stashedPrev) {
+      this.detachStageWithoutRelease();
+      this.stashEntryIntoCache(stashedPrev, targetId);
+    } else {
+      this.releaseStageMaps();
+    }
+
+    this.activeIndex = index;
+    this.sourceUri = item.uri;
+    this.sourceName = item.name;
+    this.film = item.film;
+    this.paper = item.paper;
+    this.lastColorPaper = item.lastColorPaper;
+    this.values = item.values.slice();
+    this.tone = item.tone.slice();
+    this.goodTone = DEFAULT_TONE_VALUES.slice();
+    this.toneVersion++;
+    this.toneDragging = false;
+    this.toneRendering = false;
+    this.borderId = item.borderId;
+    this.geometry = clonePhotoGeometry(item.geometry);
+    this.borderFramings.clear();
+    item.borderFramings.forEach((value: BorderFraming, key: string) => this.borderFramings.set(key, value));
+    if (this.tab === 1 && this.filmProfile(this.film).reversal) this.tab = 0;
+
+    this.goodFilm = '';
+    this.goodPaper = '';
+    this.goodValues = DEFAULT_BATCH_VALUES.slice();
+    this.retryFilm = '';
+    this.retryPaper = '';
+    this.retryValues = [];
+    this.compare = false;
+    this.resetZoom();
+    this.dirty = item.dirty;
+    this.matched = !hasBatchMaterials(item);
+
+    // Fast path 2: join an in-flight background decode instead of starting a duplicate decode.
+    const inFlight = this.decodeInFlight.get(targetId);
+    if (inFlight) {
+      this.busy = true;
+      this.importing = true;
+      this.message = '正在导入';
+      await inFlight;
+      if (!this.currentImport(revision)) return;
+      const warmed = this.photoCache.get(targetId);
+      if (warmed) {
+        this.photoCache.delete(targetId);
+        this.photoCacheLru.remove(targetId);
+        await this.restoreCachedBatchItem(index, item, warmed, undefined, revision, noticeAfterLoad, startedAt);
+        return;
+      }
+    }
+
     this.busy = true;
     this.importing = true;
-    this.message = '';
+    this.message = '正在导入';
     const operation = nativeEngine.beginOperation();
     this.importOperation = operation;
     let imported = false;
     let raw = false;
     try {
-      if (recipe && (!this.films.some((stock: Stock) => stock.id === recipe.film) ||
-        !this.papers.some((stock: Stock) => stock.id === recipe.paper))) {
-        throw new Error('卡片材料不存在');
-      }
-      this.message = '正在导入';
-      const name = new fileUri.FileUri(uri).name;
-      const knownPhoto = /\.(jpe?g|png|heic|heif|webp|gif|bmp|avif)$/i.test(name);
-      const knownRaw = /\.(dng|cr[23w]|nef|nrw|arw|srf|sr2|raf|rw2|orf|pef|ptx|3fr|fff|iiq|rwl|srw|x3f|mrw|mos|kdc|dcr|erf|mef|raw)$/i.test(name);
-      this.cancelRawPredecode();
+      const knownPhoto = isKnownPhotoFilename(item.name);
+      const knownRaw = isKnownRawFilename(item.name);
       await resourceCleanup;
       if (!this.currentImport(revision)) return;
-      await taskpool.execute(new taskpool.Task(clearNativeResources, false));
-      if (!this.currentImport(revision)) return;
-      AppLog.record('import start');
+      if (forceClearNative || !this.isBatch()) {
+        await taskpool.execute(new taskpool.Task(clearNativeResources, false));
+        if (!this.currentImport(revision)) return;
+      }
+      AppLog.record('import start index=' + index);
       const cacheDir = (this.getUIContext().getHostContext() as common.UIAbilityContext).cacheDir;
-      const file = fs.openSync(uri, fs.OpenMode.READ_ONLY);
+      const file = fs.openSync(item.uri, fs.OpenMode.READ_ONLY);
       let frame: RawFrame;
       let rotation = 0;
       try {
@@ -825,45 +2590,281 @@ struct Index {
       if (raw && !frame.displayPixels) throw new Error('RAW 预览数据缺失');
       const buf = frame.displayPixels ?? frame.pixels;
       const original = orientedPixelMap(buf, w, h, rotation);
-      const oldOriginal = this.original;
-      this.resetGeometry();
-      this.resetBorder();
-      this.clearMaterials();
-      this.sourceUri = uri;
-      this.sourceName = name;
-      this.input = frame.pixels; this.linear = raw; this.widthPx = w; this.heightPx = h;
+
+      item.linear = raw;
+      item.widthPx = w;
+      item.heightPx = h;
+      item.rawRotation = rotation;
+      item.failedLoad = false;
+      item.warning = frame.warning ?? '';
+      if (item.pendingCropRatio.length > 0) {
+        const totalRotation = (rotation + item.geometry.angle) % 360;
+        const sideways = totalRotation % 180 !== 0;
+        const aspect = sideways ? h / w : w / h;
+        const baseGeom: PhotoGeometry = {
+          angle: item.geometry.angle, ratio: 'free', left: 0, top: 0, right: 1, bottom: 1
+        };
+        item.geometry = selectRatio(baseGeom, item.pendingCropRatio, aspect);
+        item.pendingCropRatio = '';
+        this.geometry = clonePhotoGeometry(item.geometry);
+      }
+
+      if (!this.baseThumbs.has(item.id)) {
+        const thumb = this.scaleThumbFromPixelMap(original, 200);
+        if (thumb) this.setThumb(this.baseThumbs, item.id, thumb);
+      }
+
+      let croppedOriginal: image.PixelMap | undefined;
+      try {
+        croppedOriginal = editedPhoto(original, this.geometry);
+      } catch (err) {
+        original.release();
+        throw new Error(String(err));
+      }
+
+      let overlay: image.PixelMap | undefined;
+      if (this.borderId) {
+        overlay = await this.getOrLoadBorderOverlay(this.currentBorder());
+        if (!this.currentImport(revision)) {
+          croppedOriginal?.release();
+          original.release();
+          return;
+        }
+      }
+
+      this.stagePhotoId = targetId;
+      this.stageGeometryKey = geometryCacheKey(this.geometry);
+      this.stagePreviewKey = '';
+      this.stageFramedKey = '';
+      this.input = frame.pixels;
+      this.linear = raw;
+      this.widthPx = w;
+      this.heightPx = h;
       this.rawRotation = rotation;
       this.original = original;
+      this.croppedOriginal = croppedOriginal;
+      this.borderOverlay = overlay;
+      if (!hasBatchMaterials(item) && this.borderId && (overlay || this.currentBorder().width === 0)) {
+        this.replaceFrame(croppedOriginal ?? original, original, '');
+      }
       this.updateMaterialOrderHint();
       this.borderSourceRevision++;
+      this.bumpBatch();
       AppLog.record((raw ? 'import RAW complete ' : 'import photo complete ') +
         (rotation ? h + 'x' + w + ' rotation=' + rotation : w + 'x' + h));
-      this.compare = false; this.resetZoom(); this.dirty = false; this.matched = true;
-      this.message = frame.warning ?? '';
-      oldOriginal?.release();
+      this.message = noticeAfterLoad || item.warning;
       imported = true;
     } catch (err) {
       if (!this.currentImport(revision)) return;
-      this.message = '无法处理这张照片，请选择其他照片';
+      item.failedLoad = true;
+      this.bumpBatch();
+      this.message = this.isBatch() ? '无法处理这张照片，请切换其他照片或移出本组' : '无法处理这张照片，请选择其他照片';
       AppLog.failure('import', err as BusinessError); console.error('SpektraLab import: ' + String(err));
     } finally {
       nativeEngine.endOperation(operation);
       if (this.importOperation === operation) this.importOperation = 0;
       if (revision === this.importRevision) {
-        this.importing = false; this.busy = false;
+        this.importing = false;
+        this.busy = false;
       }
       if (!this.editorActive) this.releaseNativeResources();
     }
-    if (imported && recipe && this.editorActive) {
-      this.film = recipe.film;
-      this.paper = recipe.paper;
-      if (!this.filmProfile(recipe.film).monochrome) this.lastColorPaper = recipe.paper;
-      AppLog.record('home recipe ' + recipe.id + ' ' + recipe.film + ' ' + recipe.paper);
-      await this.process();
+
+    if (imported && this.editorActive && this.activeItem()?.id === targetId) {
+      if (hasBatchMaterials(item)) {
+        await this.process(item.dirty);
+      } else if (hasBatchTone(item)) {
+        await this.processTone(item.dirty);
+      } else {
+        this.updateActiveLookThumb();
+      }
+      if (this.editorActive && this.activeItem()?.id === targetId && this.currentImport(revision)) {
+        AppLog.record('switch cold complete index=' + index + ' dir=' + this.browseDirection + ' ms=' + (Date.now() - startedAt));
+      }
+      if (raw && this.editorActive && this.activeItem()?.id === targetId) {
+        this.scheduleRawPredecode(350);
+      }
+      this.scheduleBatchPreload(120);
     }
-    if (imported && raw && this.editorActive && this.sourceUri === uri) {
-      this.scheduleRawPredecode(350);
+  }
+
+  private openSyncSheet(sourceIndex: number, explicitTargets?: number[]): void {
+    if (sourceIndex < 0 || sourceIndex >= this.batchItems.length) return;
+    const targets: number[] = [];
+    if (explicitTargets && explicitTargets.length > 0) {
+      for (const idx of explicitTargets) {
+        if (idx >= 0 && idx < this.batchItems.length && idx !== sourceIndex && !targets.includes(idx)) {
+          targets.push(idx);
+        }
+      }
+    } else {
+      for (let i = 0; i < this.batchItems.length; i++) {
+        if (i !== sourceIndex) targets.push(i);
+      }
     }
+    if (targets.length === 0) return;
+    this.syncSourceIndex = sourceIndex;
+    this.syncTargetIndices = targets;
+    this.syncTargetDescription = explicitTargets ? '已选 ' + targets.length + ' 张' : '其余 ' + targets.length + ' 张';
+    this.syncSheetOpen = true;
+  }
+
+  private async applySelectiveSync(options: SyncOptions): Promise<void> {
+    const source = this.batchItems[this.syncSourceIndex];
+    this.syncSheetOpen = false;
+    if (!source) return;
+    this.cancelBatchPreload();
+    let activeChanged = false;
+    let changedCount = 0;
+    const dropPreview = options.materials || options.effects || options.exposure;
+    for (const idx of this.syncTargetIndices) {
+      const target = this.batchItems[idx];
+      if (!target) continue;
+      if (applySyncFromSource(source, target, options, selectRatio)) {
+        changedCount++;
+        this.invalidateLookThumb(target.id);
+        this.invalidateCachedDerived(target.id, dropPreview, true, options.cropRatio, options.tone);
+        if (idx === this.activeIndex) activeChanged = true;
+      }
+    }
+    this.bumpBatch();
+    if (activeChanged) await this.reloadActiveStateFromItem();
+    else if (changedCount > 0 && this.isBatch()) this.scheduleBatchPreload(220);
+    this.showTransientMessage(changedCount > 0
+      ? '已应用到 ' + changedCount + ' 张照片'
+      : '目标照片已是相同设置');
+  }
+
+  private async reloadActiveStateFromItem(): Promise<void> {
+    const active = this.activeItem();
+    if (!active || !this.original) return;
+    this.stopPreview(false);
+    this.toneVersion++;
+    this.toneDragging = false;
+    this.toneRendering = false;
+    this.borderRequest++;
+    this.borderLoading = false;
+
+    this.film = active.film;
+    this.paper = active.paper;
+    this.lastColorPaper = active.lastColorPaper;
+    this.values = active.values.slice();
+    this.tone = active.tone.slice();
+    this.goodTone = DEFAULT_TONE_VALUES.slice();
+    this.geometry = clonePhotoGeometry(active.geometry);
+    this.stageGeometryKey = geometryCacheKey(this.geometry);
+    this.borderFramings.clear();
+    active.borderFramings.forEach((value: BorderFraming, key: string) => this.borderFramings.set(key, value));
+    if (this.tab === 1 && this.filmProfile(this.film).reversal) this.tab = 0;
+
+    const oldCropOrig = this.croppedOriginal;
+    this.croppedOriginal = editedPhoto(this.original, this.geometry);
+    oldCropOrig?.release();
+
+    const oldTonedFull = this.tonedFull;
+    const oldCroppedToned = this.croppedToned;
+    this.tonedFull = undefined;
+    this.croppedToned = undefined;
+    this.stageToneKey = '';
+    oldTonedFull?.release();
+    oldCroppedToned?.release();
+
+    this.borderOverlay = undefined;
+    this.borderId = active.borderId;
+    if (this.borderId) {
+      try {
+        this.borderOverlay = await this.getOrLoadBorderOverlay(this.currentBorder());
+      } catch (_) {}
+    }
+
+    this.dirty = active.dirty;
+    this.borderSourceRevision++;
+    if (hasBatchMaterials(active)) {
+      await this.process(active.dirty);
+    } else {
+      const oldPrev = this.preview;
+      const oldCropPrev = this.croppedPreview;
+      this.preview = undefined;
+      this.croppedPreview = undefined;
+      this.stagePreviewKey = '';
+      oldPrev?.release();
+      oldCropPrev?.release();
+      this.goodFilm = '';
+      this.goodPaper = '';
+      this.goodValues = DEFAULT_BATCH_VALUES.slice();
+      this.matched = true;
+      if (hasBatchTone(active)) {
+        await this.processTone(active.dirty);
+      } else {
+        this.replaceFrame(this.croppedOriginal ?? this.original, this.original, '');
+        this.updateActiveLookThumb();
+        if (this.isBatch()) this.scheduleBatchPreload(220);
+      }
+    }
+  }
+
+  private resetBatchItem(index: number): void {
+    const item = this.batchItems[index];
+    if (!item) return;
+    resetBatchPhoto(item, DEFAULT_PAPER);
+    this.invalidateLookThumb(item.id);
+    this.invalidateCachedDerived(item.id, true, true, true, true);
+    if (index === this.activeIndex) {
+      this.toneVersion++;
+      this.toneDragging = false;
+      this.toneRendering = false;
+      this.tone = DEFAULT_TONE_VALUES.slice();
+      this.goodTone = DEFAULT_TONE_VALUES.slice();
+      this.stageToneKey = '';
+      const oldTonedFull = this.tonedFull;
+      const oldCroppedToned = this.croppedToned;
+      this.tonedFull = undefined;
+      this.croppedToned = undefined;
+      oldTonedFull?.release();
+      oldCroppedToned?.release();
+      this.resetBorder();
+      this.resetGeometry();
+      this.clearMaterials(false);
+      this.dirty = false;
+      this.borderSourceRevision++;
+    }
+    this.bumpBatch();
+  }
+
+  private removeBatchItems(indices: number[]): void {
+    if (indices.length === 0 || this.batchItems.length === 0) return;
+    const removedSet = new Set<number>();
+    for (const idx of indices) {
+      if (idx >= 0 && idx < this.batchItems.length) removedSet.add(idx);
+    }
+    if (removedSet.size === 0) return;
+    const nextIdx = nextActiveIndexAfterRemoval(this.activeIndex, this.batchItems.length, indices);
+    const activeRemoved = removedSet.has(this.activeIndex);
+    const remaining: BatchPhotoState[] = [];
+    for (let i = 0; i < this.batchItems.length; i++) {
+      if (removedSet.has(i)) {
+        this.clearItemThumbs(this.batchItems[i].id);
+        this.removePhotoCacheEntry(this.batchItems[i].id);
+      } else {
+        remaining.push(this.batchItems[i]);
+      }
+    }
+    this.batchItems = remaining;
+    if (nextIdx < 0 || remaining.length === 0) {
+      this.overviewOpen = false;
+      this.closePhoto();
+      return;
+    }
+    if (activeRemoved) {
+      this.releaseStageMaps();
+    }
+    this.previousActiveIndex = -1;
+    this.browseDirection = 0;
+    this.recentPhotoId = '';
+    this.activeIndex = nextIdx;
+    this.bumpBatch();
+    if (activeRemoved) void this.loadActiveBatchItem(nextIdx);
+    else if (this.isBatch()) this.scheduleBatchPreload(200);
   }
 
   private stopPreview(restore: boolean): void {
@@ -882,7 +2883,8 @@ struct Index {
     AppLog.record('render cancelled');
   }
 
-  private async process(): Promise<void> {
+  private async process(markDirty: boolean = true): Promise<void> {
+    this.cancelBatchPreload();
     this.version++;
     nativeEngine.cancelOperation(this.previewOperation);
     if (!this.input || !this.hasMaterials()) return;
@@ -905,21 +2907,57 @@ struct Index {
           continue;
         }
         let cropped: image.PixelMap | undefined;
+        let nextToned: image.PixelMap | undefined;
+        let nextCroppedToned: image.PixelMap | undefined;
+        const sentTone = this.tone.slice();
         try {
           cropped = editedPhoto(next, this.geometry);
-          this.replaceFrame(cropped ?? next, next, this.film);
+          if (hasToneAdjustments(sentTone)) {
+            nextToned = await this.renderToneOnPixelMap(next, sentTone);
+            nextCroppedToned = editedPhoto(nextToned, this.geometry);
+          }
+          if (version !== this.version) {
+            nextCroppedToned?.release();
+            nextToned?.release();
+            cropped?.release();
+            next.release();
+            AppLog.record('render superseded');
+            continue;
+          }
+          const nextFull = nextToned ?? next;
+          const nextBase = nextCroppedToned ?? nextToned ?? cropped ?? next;
+          this.replaceFrame(nextBase, nextFull, this.film);
         } catch (err) {
-          await cropped?.release();
-          await next.release();
+          nextCroppedToned?.release();
+          nextToned?.release();
+          cropped?.release();
+          next.release();
           throw new Error(String(err));
         }
         const old = this.preview, oldCropped = this.croppedPreview;
+        const oldToned = this.tonedFull, oldCroppedToned = this.croppedToned;
         this.preview = next; this.croppedPreview = cropped;
+        this.tonedFull = nextToned; this.croppedToned = nextCroppedToned;
         old?.release(); oldCropped?.release();
+        oldToned?.release(); oldCroppedToned?.release();
         this.goodFilm = this.film; this.goodPaper = this.paper; this.goodValues = sentValues;
+        this.goodTone = nextToned ? sentTone : DEFAULT_TONE_VALUES.slice();
+        this.stagePreviewKey = renderCacheKey(this.goodFilm, this.goodPaper, sentValues);
+        this.stageToneKey = nextToned ? tonedCacheKey(this.stagePreviewKey, toneCacheKey(sentTone)) : '';
+        this.stageGeometryKey = geometryCacheKey(this.geometry);
+        this.stageFramedKey = this.framed ? this.currentStageFramedKey() : '';
         this.borderSourceRevision++;
         AppLog.record('render complete');
-        this.dirty = true; this.matched = sentValues.every((v: number, i: number) => v === this.values[i]); this.message = '';
+        if (markDirty) this.dirty = true;
+        const active = this.activeItem();
+        if (active && active.uri === this.sourceUri) {
+          active.dirty = this.dirty;
+          if (markDirty) active.exported = false;
+          this.bumpBatch();
+        }
+        this.updateActiveLookThumb();
+        this.matched = sentValues.every((v: number, i: number) => v === this.values[i]);
+        this.message = '';
       } catch (err) {
         if (version !== this.version) {
           AppLog.record('render superseded');
@@ -927,6 +2965,13 @@ struct Index {
         }
         this.retryFilm = this.film; this.retryPaper = this.paper; this.retryValues = this.values.slice();
         this.film = this.goodFilm; this.paper = this.goodPaper; this.values = this.goodValues.slice();
+        const active = this.activeItem();
+        if (active && active.uri === this.sourceUri) {
+          active.film = this.goodFilm;
+          active.paper = this.goodPaper;
+          active.values = this.goodValues.slice();
+          this.bumpBatch();
+        }
         this.matched = true; this.message = '冲印失败，请重试或更换材料';
         AppLog.failure('render', err as BusinessError); console.error('SpektraLab render: ' + String(err));
       } finally {
@@ -938,6 +2983,129 @@ struct Index {
     this.renderInFlight = false;
     this.rendering = false;
     if (!this.input || !this.editorActive) this.releaseNativeResources();
+    else if (this.isBatch() && this.matched && !this.busy) this.scheduleBatchPreload(260);
+  }
+
+  private async renderToneOnPixelMap(source: image.PixelMap, tone: number[],
+    priority: taskpool.Priority = taskpool.Priority.HIGH): Promise<image.PixelMap> {
+    const info = source.getImageInfoSync();
+    const width = info.size.width;
+    const height = info.size.height;
+    const rgba = new ArrayBuffer(width * height * 4);
+    source.readPixelsToBufferSync(rgba);
+    straightPhotoPixels(rgba, info.alphaType === image.AlphaType.PREMUL);
+    const task = new taskpool.Task(renderTonedMap, rgba, width, height, 0, fullPhoto(), tone.slice());
+    task.setTransferList([rgba]);
+    return await taskpool.execute(task, priority) as image.PixelMap;
+  }
+
+  private async processTone(markDirty: boolean = true, duringDrag: boolean = false): Promise<void> {
+    this.cancelBatchPreload();
+    this.toneVersion++;
+    const source = this.untonedFull();
+    if (!source) return;
+    if (!hasToneAdjustments(this.tone)) {
+      const oldToned = this.tonedFull;
+      const oldCroppedToned = this.croppedToned;
+      this.tonedFull = undefined;
+      this.croppedToned = undefined;
+      this.goodTone = DEFAULT_TONE_VALUES.slice();
+      this.stageToneKey = '';
+      oldToned?.release();
+      oldCroppedToned?.release();
+      if (this.borderId && this.original) {
+        this.replaceFrame(this.borderBase() ?? this.original, this.effectiveFull() ?? this.original, this.goodFilm);
+      }
+      this.borderSourceRevision++;
+      const active = this.activeItem();
+      if (active && active.uri === this.sourceUri) {
+        this.dirty = active.dirty;
+        this.bumpBatch();
+      } else {
+        this.dirty = this.hasMaterials() || this.hasGeometry() || !!this.borderId;
+      }
+      if (!duringDrag) {
+        this.updateActiveLookThumb();
+        if (this.isBatch() && !this.busy && !this.rendering) this.scheduleBatchPreload(280);
+      }
+      return;
+    }
+
+    if (!duringDrag) this.toneRendering = true;
+    if (this.toneRenderInFlight) return;
+    this.toneRenderInFlight = true;
+    try {
+      while (this.editorActive && this.untonedFull()) {
+        const version = this.toneVersion;
+        const sentTone = this.tone.slice();
+        const activePhotoId = this.stagePhotoId;
+        const basePreviewKey = this.preview && this.stagePreviewKey ? this.stagePreviewKey : 'orig';
+        const baseSource = this.untonedFull()!;
+        if (!hasToneAdjustments(sentTone)) {
+          const oldToned = this.tonedFull;
+          const oldCroppedToned = this.croppedToned;
+          this.tonedFull = undefined;
+          this.croppedToned = undefined;
+          this.goodTone = DEFAULT_TONE_VALUES.slice();
+          this.stageToneKey = '';
+          oldToned?.release();
+          oldCroppedToned?.release();
+          if (this.borderId && this.original) {
+            this.replaceFrame(this.borderBase() ?? this.original, this.effectiveFull() ?? this.original, this.goodFilm);
+          }
+          this.borderSourceRevision++;
+          if (!duringDrag) this.updateActiveLookThumb();
+          break;
+        }
+        const nextToned = await this.renderToneOnPixelMap(baseSource, sentTone);
+        const currentBaseKey = this.preview && this.stagePreviewKey ? this.stagePreviewKey : 'orig';
+        if (!this.editorActive || this.stagePhotoId !== activePhotoId || currentBaseKey !== basePreviewKey) {
+          nextToned.release();
+          break;
+        }
+        if (version !== this.toneVersion) {
+          nextToned.release();
+          continue;
+        }
+        let nextCroppedToned: image.PixelMap | undefined;
+        try {
+          nextCroppedToned = editedPhoto(nextToned, this.geometry);
+          if (this.borderId) {
+            this.replaceFrame(nextCroppedToned ?? nextToned, nextToned, this.goodFilm);
+          }
+        } catch (err) {
+          nextCroppedToned?.release();
+          nextToned.release();
+          throw new Error(String(err));
+        }
+        const oldToned = this.tonedFull;
+        const oldCroppedToned = this.croppedToned;
+        this.tonedFull = nextToned;
+        this.croppedToned = nextCroppedToned;
+        this.goodTone = sentTone;
+        this.stageToneKey = tonedCacheKey(basePreviewKey, toneCacheKey(sentTone));
+        this.stageFramedKey = this.framed ? this.currentStageFramedKey() : '';
+        oldToned?.release();
+        oldCroppedToned?.release();
+        this.borderSourceRevision++;
+        if (markDirty) this.dirty = true;
+        const active = this.activeItem();
+        if (active && active.uri === this.sourceUri) {
+          this.dirty = active.dirty;
+          this.bumpBatch();
+        }
+        if (!duringDrag) this.updateActiveLookThumb();
+        if (version === this.toneVersion) break;
+      }
+    } catch (err) {
+      AppLog.failure('tone render', err as BusinessError);
+    } finally {
+      this.toneRenderInFlight = false;
+      this.toneRendering = false;
+      if (this.editorActive && this.isBatch() && !this.toneDragging && !this.busy && !this.rendering) {
+        this.scheduleBatchPreload(280);
+      }
+    }
   }
 
   @State private cardWidth: number = 108;
@@ -1044,12 +3212,25 @@ struct Index {
     this.updateMaterialOrderHint();
   }
   private leaveDialog: CustomDialogController = new CustomDialogController({
-    builder: LeaveEditorDialog({discard: () => this.closePhoto()}),
+    builder: LeaveEditorDialog({
+      getTitle: () => this.isBatch() ? '退出这组照片？' : '放弃本次调整？',
+      getDetail: () => {
+        const unsaved = countUnsavedPhotos(this.batchItems);
+        if (!this.isBatch()) return '未保存的调整将丢失，原照片会保留。';
+        return unsaved > 0 ? '还有 ' + unsaved + ' 张照片的调整未保存，原照片会保留。' : '确定退出这组照片的编辑？原照片会保留。';
+      },
+      discard: () => this.closePhoto()
+    }),
     customStyle: true, alignment: DialogAlignment.Center, autoCancel: true
   });
   private replaceDialog: CustomDialogController = new CustomDialogController({
     builder: LeaveEditorDialog({
-      title: '替换当前照片？', detail: '新照片导入成功后，本次未保存的调整会丢失。',
+      getTitle: () => this.isBatch() ? '替换这组照片？' : '替换当前照片？',
+      getDetail: () => {
+        const unsaved = countUnsavedPhotos(this.batchItems);
+        if (!this.isBatch()) return '新照片导入成功后，本次未保存的调整会丢失。';
+        return unsaved > 0 ? '导入新照片后，当前 ' + unsaved + ' 张未保存的调整会丢失。' : '确定替换当前这组照片？原照片会保留。';
+      },
       confirmLabel: '替换照片', discard: () => this.finishReplacement(true), keep: () => this.finishReplacement(false)
     }),
     customStyle: true, alignment: DialogAlignment.Center, autoCancel: true,
@@ -1111,23 +3292,39 @@ struct Index {
   }
 
   private closePhoto(): void {
+    this.clearTransientMessageTimer();
     this.hideFan();
     this.cancelRawPredecode();
+    this.stopImport();
     this.stopPreview(false);
     this.releaseNativeResources();
-    this.input = undefined;
-    const preview = this.preview, original = this.original;
-    this.preview = undefined; this.original = undefined;
+    this.clearAllPhotoCache();
+    this.clearBorderOverlayCache();
+    this.releaseStageMaps();
+    this.clearAllThumbs();
+    this.batchItems = [];
+    this.activeIndex = 0;
+    this.previousActiveIndex = -1;
+    this.browseDirection = 0;
+    this.recentPhotoId = '';
+    this.syncAll = true;
+    this.overviewOpen = false;
+    this.syncSheetOpen = false;
+    this.exportModalOpen = false;
     this.resetBorder();
     this.resetGeometry();
     this.sourceUri = ''; this.sourceName = ''; this.widthPx = 0; this.heightPx = 0; this.linear = false;
     this.rawRotation = 0;
     this.film = ''; this.paper = ''; this.lastColorPaper = DEFAULT_PAPER;
     this.values = [0, 1, 1, 1];
+    this.tone = DEFAULT_TONE_VALUES.slice();
+    this.goodTone = DEFAULT_TONE_VALUES.slice();
+    this.toneDragging = false;
+    this.toneRendering = false;
     this.dirty = false; this.matched = false; this.message = '';
     this.tab = 0; this.panel = 1; this.panelPosition = 1; this.compare = false; this.resetZoom();
     this.updateMaterialOrderHint();
-    preview?.release(); original?.release();
+    this.bumpBatch();
     this.scheduleReviewPrompt();
   }
 
@@ -1141,13 +3338,24 @@ struct Index {
     this.reviewTimer = setTimeout(() => {
       this.reviewTimer = -1;
       if (!this.editorActive || !AppStorage.get<boolean>('appInForeground') || this.busy ||
-        this.original || this.importing || this.choosingPhoto) return;
+        this.original || this.batchItems.length > 0 || this.importing || this.choosingPhoto ||
+        AppStorage.get<boolean>('releaseNotesDialogOpen') === true) return;
       AppReviewService.requestIfEligible(this.getUIContext().getHostContext() as common.UIAbilityContext);
     }, 650);
   }
 
   onBackPress(): boolean {
     this.cancelReviewPrompt();
+    if (this.exportModalOpen) {
+      if (this.exportModalState === 'running' || this.exportModalState === 'waitingGrant') {
+        this.cancelBatchExport();
+      } else {
+        this.exportModalOpen = false;
+      }
+      return true;
+    }
+    if (this.syncSheetOpen) { this.syncSheetOpen = false; return true; }
+    if (this.overviewOpen) { this.overviewOpen = false; return true; }
     if (this.choosingPhoto) { this.cancelPhoto(); return true; }
     if (this.cropOpen) { this.cropOpen = false; return true; }
     if (this.framingOpen) { this.framingOpen = false; return true; }
@@ -1164,46 +3372,52 @@ struct Index {
       return true;
     }
     if (this.busy) return false;
-    if (!this.original) return false;
+    if (!this.original && this.batchItems.length === 0) return false;
     if (!this.wide() && this.panel === 2) { this.snapPanel(1); return true; }
-    if (this.dirty || !this.matched) this.leaveDialog.open();
+    if (countUnsavedPhotos(this.batchItems) > 0 || this.dirty || !this.matched) this.leaveDialog.open();
     else this.closePhoto();
     return true;
   }
   private async renderOriginal(params: string | undefined, geometry: PhotoGeometry,
-    attempt: ExportAttempt, fastExport: boolean): Promise<image.PixelMap | undefined> {
+    attempt: ExportAttempt, fastExport: boolean, tone: number[]): Promise<image.PixelMap | undefined> {
     const cacheDir = (this.getUIContext().getHostContext() as common.UIAbilityContext).cacheDir;
     const source = fs.openSync(this.sourceUri, fs.OpenMode.READ_ONLY);
     try {
       if (this.linear) {
         return await taskpool.execute(new taskpool.Task(renderRawPrint, this.assets, source.fd, params ?? '', cacheDir,
-          this.rawRotation, geometry, attempt.nativeOperation, fastExport), taskpool.Priority.HIGH) as image.PixelMap;
+          this.rawRotation, geometry, attempt.nativeOperation, fastExport, tone.slice()), taskpool.Priority.HIGH) as image.PixelMap;
       }
       const frame = await this.readPhoto(source.fd, false, () => attempt.cancelled);
       if (attempt.cancelled) return undefined;
       if (params === undefined) {
+        if (hasToneAdjustments(tone)) {
+          const toneTask = new taskpool.Task(renderTonedMap, frame.pixels, frame.width, frame.height, 0, geometry, tone.slice());
+          toneTask.setTransferList([frame.pixels]);
+          return await taskpool.execute(toneTask, taskpool.Priority.HIGH) as image.PixelMap;
+        }
         return geometryMap(frame.pixels, frame.width, frame.height, 0, geometry);
       }
       const task = new taskpool.Task(renderPixels, this.assets, frame.pixels,
-        frame.width, frame.height, params, false, 0, geometry, attempt.nativeOperation, fastExport);
+        frame.width, frame.height, params, false, 0, geometry, attempt.nativeOperation, fastExport, tone.slice());
       task.setTransferList([frame.pixels]);
       return await taskpool.execute(task, taskpool.Priority.HIGH) as image.PixelMap;
     } finally { fs.closeSync(source); }
   }
 
   private rawSaveHint(): string {
-    if (!this.original || !this.linear || this.hasMaterials()) return '';
+    if (this.isBatch() || !this.original || !this.linear || this.hasMaterials()) return '';
     if (!this.film && !this.paper) return '保存 RAW 前请先选择胶片和相纸';
     return this.film ? '保存 RAW 前请先选择相纸' : '保存 RAW 前请先选择胶片';
   }
 
   private canSave(): boolean {
-    return !!this.sourceUri && (this.hasMaterials() || (!this.linear && (this.hasGeometry() || !!this.borderId))) &&
-      this.matched && !this.busy && !this.rendering && !this.borderLoading;
+    return !!this.sourceUri && (this.hasMaterials() || (!this.linear && (this.hasGeometry() || !!this.borderId || hasToneAdjustments(this.tone)))) &&
+      this.matched && !this.busy && !this.rendering && !this.borderLoading && !this.toneRendering;
   }
 
   private async save(): Promise<void> {
     if (!this.canSave()) return;
+    this.cancelBatchPreload();
     if (this.predecodeTimer !== -1) {
       clearTimeout(this.predecodeTimer);
       this.predecodeTimer = -1;
@@ -1221,6 +3435,7 @@ struct Index {
     const quality = normalizeExportQuality(this.exportQuality);
     const fastExport = isFastExport(quality);
     const params = this.hasMaterials() ? this.params(this.film, this.paper, this.linear) : undefined;
+    const toneSnapshot = this.tone.slice();
     AppLog.record('export start quality=' + quality);
     let print: image.PixelMap | undefined;
     let framed: image.PixelMap | undefined;
@@ -1236,7 +3451,7 @@ struct Index {
       const extension = exportExtension(mime);
       const renderStarted = Date.now();
       attempt.nativeOperation = nativeEngine.beginOperation();
-      print = await this.renderOriginal(params, geometry, attempt, fastExport);
+      print = await this.renderOriginal(params, geometry, attempt, fastExport, toneSnapshot);
       if (!print || attempt.cancelled) return;
       AppLog.record('export render ms=' + (Date.now() - renderStarted));
       AppLog.record('export border ' + (border.id || 'none'));
@@ -1275,6 +3490,12 @@ struct Index {
       const savedName = await this.publishExport(ctx, attempt, temp, extension, title);
       if (savedName === undefined) return;
       this.dirty = false; this.message = '已保存到相册';
+      const active = this.activeItem();
+      if (active && active.uri === this.sourceUri) {
+        active.dirty = false;
+        active.exported = true;
+        this.bumpBatch();
+      }
       AppReviewService.recordExport(ctx);
       AppLog.record('export complete ' + mime + ' ' + expected.width + 'x' + expected.height);
       AppLog.record('export filename ' + savedName);
@@ -1301,6 +3522,301 @@ struct Index {
     }
   }
 
+  private async selectExportQualityInline(quality: ExportQuality): Promise<void> {
+    const normalized = normalizeExportQuality(quality);
+    if (this.exportQuality === normalized) return;
+    this.exportQuality = normalized;
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const settings = this.materialSettings ?? preferences.getPreferencesSync(ctx, {name: 'settings'});
+      this.materialSettings = settings;
+      settings.putSync('exportQuality', normalized);
+      await settings.flush();
+    } catch (err) {
+      AppLog.failure('export quality save', err as BusinessError);
+    }
+  }
+
+  private openExportConfirm(indices: number[]): void {
+    if (!this.isBatch() || this.exportModalState === 'running' || this.exportModalState === 'waitingGrant') return;
+    if (this.busy && !this.importing) return;
+    this.stopImport();
+    this.stopPreview(true);
+    this.cancelRawPredecode();
+    this.cancelBatchPreload();
+    this.borderRequest++;
+    this.borderLoading = false;
+    const summary = summarizeBatchExport(this.batchItems, indices);
+    this.exportScopeIndices = summary.targetIndices;
+    this.exportSummary = summary;
+    this.exportModalState = 'confirm';
+    this.exportModalError = '';
+    this.exportModalOpen = true;
+  }
+
+  private cancelBatchExport(): void {
+    this.batchExportCancelled = true;
+    this.exportCancelledRemaining = true;
+    if (this.batchExportAttempt) {
+      this.batchExportAttempt.cancelled = true;
+      nativeEngine.cancelOperation(this.batchExportAttempt.nativeOperation);
+    }
+    this.resumeSaveAuthorization();
+  }
+
+  private resumeBatchGrant(): void {
+    this.exportModalState = 'running';
+    this.resumeSaveAuthorization();
+  }
+
+  private async publishBatchExport(ctx: common.UIAbilityContext, attempt: ExportAttempt, temp: string,
+    extension: string, title: string): Promise<string | undefined> {
+    const library = photoAccessHelper.getPhotoAccessHelper(ctx);
+    while (!this.batchExportCancelled && await attempt.beginCommit()) {
+      const request = photoAccessHelper.MediaAssetChangeRequest.createAssetRequest(
+        ctx, photoAccessHelper.PhotoType.IMAGE, extension, {title: title});
+      request.addResource(photoAccessHelper.ResourceType.IMAGE_RESOURCE, fileUri.getUriFromPath(temp));
+      const started = Date.now();
+      try {
+        await library.applyChanges(request);
+        AppLog.record('batch export write ms=' + (Date.now() - started));
+        return request.getAsset().displayName;
+      } catch (err) {
+        if ((err as BusinessError).code !== 201) throw new Error((err as BusinessError).message);
+        attempt.committing = false;
+        this.exportModalState = 'waitingGrant';
+        this.waitingForSaveGrant = true;
+        await new Promise<void>((resolve) => { this.resumeSaveGrant = resolve; });
+        if (!this.batchExportCancelled && !attempt.cancelled) this.exportModalState = 'running';
+      }
+    }
+    return undefined;
+  }
+
+  private async renderOriginalForItem(item: BatchPhotoState, attempt: ExportAttempt,
+    fastExport: boolean): Promise<image.PixelMap | undefined> {
+    const cacheDir = (this.getUIContext().getHostContext() as common.UIAbilityContext).cacheDir;
+    const source = fs.openSync(item.uri, fs.OpenMode.READ_ONLY);
+    try {
+      if (item.linear) {
+        if (item.widthPx === 0 || item.heightPx === 0) {
+          const previewFrame = await taskpool.execute(
+            new taskpool.Task(decodeRaw, source.fd, cacheDir, attempt.nativeOperation),
+            taskpool.Priority.HIGH
+          ) as RawFrame;
+          if (attempt.cancelled) return undefined;
+          let rotation = 0;
+          if (previewFrame.displayPixels) {
+            rotation = await rawPreviewRotation(source.fd, previewFrame.displayPixels,
+              previewFrame.width, previewFrame.height);
+          }
+          item.widthPx = previewFrame.width;
+          item.heightPx = previewFrame.height;
+          item.rawRotation = rotation;
+          if (item.pendingCropRatio.length > 0) {
+            const totalRotation = (rotation + item.geometry.angle) % 360;
+            const sideways = totalRotation % 180 !== 0;
+            const aspect = sideways ? previewFrame.height / previewFrame.width : previewFrame.width / previewFrame.height;
+            const baseGeom: PhotoGeometry = {
+              angle: item.geometry.angle, ratio: 'free', left: 0, top: 0, right: 1, bottom: 1
+            };
+            item.geometry = selectRatio(baseGeom, item.pendingCropRatio, aspect);
+            item.pendingCropRatio = '';
+          }
+        }
+        const border = this.borders.find((b: FrameBorder) => b.id === item.borderId) ?? NO_FRAME;
+        const framing = item.borderFramings.get(this.framingKey(border, item.geometry.angle));
+        const geometry = framing ? fullPhoto() : item.geometry;
+        const params = hasBatchMaterials(item) ? this.paramsFor(item.film, item.paper, true, item.values) : '';
+        return await taskpool.execute(
+          new taskpool.Task(renderRawPrint, this.assets, source.fd, params, cacheDir,
+            item.rawRotation, geometry, attempt.nativeOperation, fastExport, item.tone.slice()),
+          taskpool.Priority.HIGH
+        ) as image.PixelMap;
+      }
+
+      const frame = await this.readPhoto(source.fd, false, () => attempt.cancelled);
+      if (attempt.cancelled) return undefined;
+      item.widthPx = frame.width;
+      item.heightPx = frame.height;
+      item.rawRotation = 0;
+      if (item.pendingCropRatio.length > 0) {
+        const sideways = item.geometry.angle % 180 !== 0;
+        const aspect = sideways ? frame.height / frame.width : frame.width / frame.height;
+        const baseGeom: PhotoGeometry = {
+          angle: item.geometry.angle, ratio: 'free', left: 0, top: 0, right: 1, bottom: 1
+        };
+        item.geometry = selectRatio(baseGeom, item.pendingCropRatio, aspect);
+        item.pendingCropRatio = '';
+      }
+      const border = this.borders.find((b: FrameBorder) => b.id === item.borderId) ?? NO_FRAME;
+      const framing = item.borderFramings.get(this.framingKey(border, item.geometry.angle));
+      const geometry = framing ? fullPhoto() : item.geometry;
+      if (!hasBatchMaterials(item)) {
+        if (hasBatchTone(item)) {
+          const toneTask = new taskpool.Task(renderTonedMap, frame.pixels, frame.width, frame.height, 0, geometry, item.tone.slice());
+          toneTask.setTransferList([frame.pixels]);
+          return await taskpool.execute(toneTask, taskpool.Priority.HIGH) as image.PixelMap;
+        }
+        return geometryMap(frame.pixels, frame.width, frame.height, 0, geometry);
+      }
+      const params = this.paramsFor(item.film, item.paper, false, item.values);
+      const task = new taskpool.Task(renderPixels, this.assets, frame.pixels,
+        frame.width, frame.height, params, false, 0, geometry, attempt.nativeOperation, fastExport, item.tone.slice());
+      task.setTransferList([frame.pixels]);
+      return await taskpool.execute(task, taskpool.Priority.HIGH) as image.PixelMap;
+    } finally { fs.closeSync(source); }
+  }
+
+  private async runBatchExport(indices: number[]): Promise<void> {
+    if (indices.length === 0 || this.busy) return;
+    if (this.predecodeTimer !== -1) {
+      clearTimeout(this.predecodeTimer);
+      this.predecodeTimer = -1;
+    }
+    this.cancelBatchPreload();
+    this.evictAllInactivePhotoCache();
+    this.busy = true;
+    this.batchExportCancelled = false;
+    this.exportCancelledRemaining = false;
+    this.exportModalState = 'running';
+    this.exportTotalSteps = indices.length;
+    this.exportCurrentStep = 0;
+    this.exportSavedCount = 0;
+    this.exportFailedIndices = [];
+    this.exportFailedCount = 0;
+    this.exportFailedNamesText = '';
+    this.exportModalError = '';
+
+    let mime: string = 'image/jpeg';
+    let extension: string = 'jpg';
+    try {
+      const encoder = image.createImagePacker();
+      try { mime = exportMime(this.exportFormat, encoder.supportedFormats); }
+      finally { await encoder.release(); }
+      extension = exportExtension(mime);
+    } catch (err) {
+      this.busy = false;
+      this.exportModalState = 'confirm';
+      this.exportModalError = (err as BusinessError).message ?? '无法初始化图片编码器';
+      return;
+    }
+
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const quality = normalizeExportQuality(this.exportQuality);
+    const fastExport = isFastExport(quality);
+    AppLog.record('batch export start count=' + indices.length + ' quality=' + quality);
+
+    for (let step = 0; step < indices.length; step++) {
+      if (this.batchExportCancelled || !this.editorActive) break;
+      const idx = indices[step];
+      const item = this.batchItems[idx];
+      if (!item || !canExportBatchItem(item)) continue;
+
+      this.exportCurrentStep = step + 1;
+      this.exportCurrentId = item.id;
+      this.exportCurrentName = item.name;
+      this.exportCurrentStockLabel = item.film ? this.shortName(this.filmProfile(item.film)) : '原图调整';
+      this.exportCurrentStage = '正在冲印';
+
+      const attempt = new ExportAttempt();
+      this.batchExportAttempt = attempt;
+      let print: image.PixelMap | undefined;
+      let framed: image.PixelMap | undefined;
+      let overlay: image.PixelMap | undefined;
+      let temp: string = '';
+
+      try {
+        attempt.nativeOperation = nativeEngine.beginOperation();
+        print = await this.renderOriginalForItem(item, attempt, fastExport);
+        if (!print || attempt.cancelled || this.batchExportCancelled) {
+          if (this.batchExportCancelled) break;
+          throw new Error('冲印未返回结果');
+        }
+
+        const border = this.borders.find((b: FrameBorder) => b.id === item.borderId) ?? NO_FRAME;
+        const framing = item.borderFramings.get(this.framingKey(border, item.geometry.angle));
+        if (border.id) {
+          this.exportCurrentStage = '添加胶片边框';
+          overlay = await loadBorderOverlay(ctx.resourceManager, border);
+          if (attempt.cancelled || this.batchExportCancelled) {
+            if (this.batchExportCancelled) break;
+            throw new Error('边框加载取消');
+          }
+          framed = await taskpool.execute(
+            new taskpool.Task(frameExport, print, border, overlay, this.borderFilm(item.film), framing),
+            taskpool.Priority.HIGH
+          ) as image.PixelMap;
+          if (attempt.cancelled || this.batchExportCancelled) {
+            if (this.batchExportCancelled) break;
+            throw new Error('边框合成取消');
+          }
+        }
+
+        this.exportCurrentStage = '写入相册';
+        const output = framed ?? print;
+        const expected = output.getImageInfoSync().size;
+        temp = ctx.cacheDir + '/print-' + util.generateRandomUUID() + '.' + extension;
+        const file = fs.openSync(temp, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE);
+        try {
+          const packer = image.createImagePacker();
+          try { await packer.packToFile(output, file.fd, {format: mime, quality: 95}); }
+          finally { await packer.release(); }
+          if (attempt.cancelled || this.batchExportCancelled) break;
+          if (!fs.statSync(file.fd).size) throw new Error('图片编码结果为空');
+          const encoded = image.createImageSource(temp);
+          try {
+            const info = await encoded.getImageInfo();
+            const sameFormat = info.mimeType === mime ||
+              (['image/heic', 'image/heif'].includes(mime) && ['image/heic', 'image/heif'].includes(info.mimeType));
+            if (!sameFormat || info.size.width !== expected.width || info.size.height !== expected.height) {
+              throw new Error('编码后的图片格式或尺寸不一致');
+            }
+          } finally { await encoded.release(); }
+        } finally { fs.closeSync(file); }
+
+        const title = exportTitle(item.name, item.film, item.paper);
+        const savedName = await this.publishBatchExport(ctx, attempt, temp, extension, title);
+        if (savedName === undefined) break;
+
+        item.dirty = false;
+        item.exported = true;
+        if (idx === this.activeIndex) this.dirty = false;
+        this.exportSavedCount++;
+        this.bumpBatch();
+        AppReviewService.recordExport(ctx);
+        AppLog.record('batch export item ok idx=' + idx + ' file=' + savedName);
+      } catch (err) {
+        if (attempt.cancelled || this.batchExportCancelled) break;
+        this.exportFailedIndices.push(idx);
+        this.exportFailedCount = this.exportFailedIndices.length;
+        AppLog.failure('batch export item ' + item.name, err as BusinessError);
+      } finally {
+        nativeEngine.endOperation(attempt.nativeOperation);
+        if (this.batchExportAttempt === attempt) this.batchExportAttempt = undefined;
+        if (temp) {
+          try { fs.unlinkSync(temp); } catch (_) {}
+        }
+        framed?.release();
+        print?.release();
+        overlay?.release();
+      }
+    }
+
+    this.exportFailedCount = this.exportFailedIndices.length;
+    this.exportFailedNamesText = this.exportFailedIndices
+      .map((idx: number) => this.batchItems[idx]?.name ?? '')
+      .filter((name: string) => name.length > 0)
+      .join('、');
+    this.busy = false;
+    this.exportCurrentStage = '';
+    this.exportModalState = 'done';
+    if (this.exportSavedCount > 0 && !this.exportCancelledRemaining && this.exportFailedCount === 0) {
+      this.message = '已保存 ' + this.exportSavedCount + ' 张照片到相册';
+    }
+    if (!this.editorActive) this.releaseNativeResources();
+  }
+
   @Builder
   action(label: string, fn: () => void, accent: boolean = false) {
     Button(label, {type: ButtonType.Normal}).borderRadius(CORNER_RADIUS).fontSize(16).height(48).fontColor(accent ? '#EFBD70' : '#ECEAE5')
@@ -1314,6 +3830,7 @@ struct Index {
         Image(this.displayedPhoto())
           .width(this.displayedWidth() * this.fittedScale()).height(this.displayedHeight() * this.fittedScale())
           .objectFit(ImageFit.Contain).borderRadius(this.framed && !this.compare ? 0 : CORNER_RADIUS).clip(true)
+          .colorFilter(this.activeColorFilter())
           .scale({x: this.zoom, y: this.zoom}).translate({x: this.dx, y: this.dy})
       }.width('100%').height('100%').borderRadius(CORNER_RADIUS).clip(true)
         .onAreaChange((_a, b) => { this.extentX = Number(b.width); this.extentY = Number(b.height); this.move(this.dx, this.dy); })
@@ -1331,6 +3848,15 @@ struct Index {
           DevelopingFilm({label: this.message, onSaveHelp: () => { this.saveHelpOpen = true; }})
         }.width('100%').height('100%').hitTestBehavior(HitTestMode.Transparent)
       }
+      if (this.isBatch()) {
+        Text(String(this.activeIndex + 1).padStart(2, '0') + ' / ' + String(this.batchItems.length).padStart(2, '0') +
+          (this.film ? ' · ' + this.shortName(this.filmProfile(this.film)) : ''))
+          .fontSize(12).fontWeight(FontWeight.Medium).fontColor('#F2ECE5')
+          .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+          .backgroundColor('#C8171819').borderRadius(8)
+          .border({ width: 0.5, color: '#4DDFB26B', radius: 8 })
+          .position({ x: 10, y: 10 }).hitTestBehavior(HitTestMode.None)
+      }
       Row({space: 6}) {
         Button(this.canAdjustFraming() ? '调整取景' : '裁切', {type: ButtonType.Normal})
           .id('photo-crop-action').height(36).width(this.canAdjustFraming() ? 82 : 58).borderRadius(CORNER_RADIUS)
@@ -1339,6 +3865,7 @@ struct Index {
           .backgroundColor('#AD252425').accessibilityText(this.canAdjustFraming() ? '调整边框取景' : '裁切与旋转')
           .enabled(!this.busy)
           .onClick(() => {
+            this.cancelBatchPreload();
             this.stopPreview(true);
             this.borderRequest++;
             this.borderLoading = false;
@@ -1359,19 +3886,56 @@ struct Index {
 
   private hasMaterials(): boolean { return this.film.length > 0 && this.paper.length > 0; }
 
-  private clearMaterials(): void {
+  private clearMaterials(syncOthers: boolean = true): void {
+    this.cancelBatchPreload();
     this.stopPreview(false);
     this.film = ''; this.paper = ''; this.lastColorPaper = DEFAULT_PAPER;
     this.values = [0, 1, 1, 1];
     const preview = this.preview, cropped = this.croppedPreview;
+    const oldToned = this.tonedFull, oldCroppedToned = this.croppedToned;
     this.preview = undefined; this.croppedPreview = undefined;
+    this.tonedFull = undefined; this.croppedToned = undefined;
+    this.stagePreviewKey = '';
+    this.stageToneKey = '';
+    this.goodTone = DEFAULT_TONE_VALUES.slice();
     preview?.release(); cropped?.release();
+    oldToned?.release(); oldCroppedToned?.release();
     const base = this.croppedOriginal ?? this.original;
-    if (base && this.original && this.borderId) this.replaceFrame(base, this.original, '');
+    if (base && this.original && this.borderId && !hasToneAdjustments(this.tone)) {
+      this.replaceFrame(base, this.original, '');
+    }
     this.goodFilm = ''; this.goodPaper = ''; this.goodValues = this.values.slice();
     this.borderSourceRevision++;
     this.retryFilm = ''; this.retryPaper = ''; this.retryValues = [];
-    this.matched = true; this.dirty = this.hasGeometry() || !!this.borderId; this.message = ''; this.compare = false;
+    this.matched = true;
+    this.dirty = this.hasGeometry() || !!this.borderId || hasToneAdjustments(this.tone);
+    this.message = ''; this.compare = false;
+    const active = this.activeItem();
+    if (active && active.uri === this.sourceUri) {
+      active.film = '';
+      active.paper = '';
+      active.lastColorPaper = DEFAULT_PAPER;
+      active.values = DEFAULT_BATCH_VALUES.slice();
+      active.dirty = this.dirty;
+      active.exported = false;
+    }
+    if (syncOthers && this.isBatch() && this.syncAll && this.films.length > 0) {
+      const clearStock = this.films[0];
+      for (let i = 0; i < this.batchItems.length; i++) {
+        if (i !== this.activeIndex &&
+          applyStockPickToItem(this.batchItems[i], clearStock, this.films, this.papers, DEFAULT_FILM, DEFAULT_PAPER)) {
+          this.invalidateLookThumb(this.batchItems[i].id);
+          this.invalidateCachedDerived(this.batchItems[i].id, true, true);
+        }
+      }
+    }
+    this.bumpBatch();
+    if (hasToneAdjustments(this.tone)) {
+      void this.processTone(false);
+    } else {
+      this.updateActiveLookThumb();
+      if (this.isBatch()) this.scheduleBatchPreload(260);
+    }
   }
 
   private selected(stock: Stock): boolean { return stock.id === (stock.paper ? this.paper : this.film); }
@@ -1385,9 +3949,16 @@ struct Index {
 
   private pick(stock: Stock): void {
     if (this.busy || !this.input) return;
-    if (!stock.id) { this.clearMaterials(); return; }
+    if (!stock.id) { this.clearMaterials(true); return; }
     if (this.selected(stock)) return;
-    if (stock.paper) {
+    this.cancelBatchPreload();
+    const active = this.activeItem();
+    if (active && active.uri === this.sourceUri) {
+      if (!applyStockPickToItem(active, stock, this.films, this.papers, DEFAULT_FILM, DEFAULT_PAPER)) return;
+      this.film = active.film;
+      this.paper = active.paper;
+      this.lastColorPaper = active.lastColorPaper;
+    } else if (stock.paper) {
       this.paper = stock.id;
       if (!this.film) this.film = DEFAULT_FILM;
     } else {
@@ -1399,6 +3970,16 @@ struct Index {
       if (paper.id && !paper.monochrome) this.lastColorPaper = paper.id;
       this.film = stock.id;
     }
+    if (this.isBatch() && this.syncAll) {
+      for (let i = 0; i < this.batchItems.length; i++) {
+        if (i !== this.activeIndex &&
+          applyStockPickToItem(this.batchItems[i], stock, this.films, this.papers, DEFAULT_FILM, DEFAULT_PAPER)) {
+          this.invalidateLookThumb(this.batchItems[i].id);
+          this.invalidateCachedDerived(this.batchItems[i].id, true, true);
+        }
+      }
+    }
+    this.bumpBatch();
     this.process();
   }
 
@@ -1513,6 +4094,7 @@ struct Index {
   adjustmentSlider(index: number) {
     Slider({value: this.values[index], min: index === 0 ? -this.limits[0] : 0,
       max: this.limits[index], step: 0.1, style: SliderStyle.InSet})
+      .id('adjust-slider-film-' + index)
       .width('100%').height(44).trackThickness(24)
       .blockSize({width: 18, height: 18})
       .selectedColor('#DCAF70').trackColor('#393638').blockColor('#FFF2DC')
@@ -1529,35 +4111,185 @@ struct Index {
       .onChange((v, mode) => this.adjust(index, v, mode))
   }
 
+  @Builder
+  toneSlider(toneIndex: number) {
+    Slider({value: this.tone[toneIndex], min: TONE_MIN, max: TONE_MAX, step: 1, style: SliderStyle.InSet})
+      .id('adjust-slider-' + this.toneIds[toneIndex])
+      .width('100%').height(44).trackThickness(24)
+      .blockSize({width: 18, height: 18})
+      .selectedColor('#DCAF70').trackColor('#393638').blockColor('#FFF2DC')
+      .blockBorderColor('#E7CDA7').blockBorderWidth(1)
+      .sliderInteractionMode(SliderInteraction.SLIDE_ONLY)
+      .onGestureJudgeBegin((info: GestureInfo, event: BaseGestureEvent) => {
+        if (info.isSystemGesture && info.type === GestureControl.GestureType.PAN_GESTURE) {
+          const pan = event as PanGestureEvent;
+          if (!horizontalAdjustment(pan.offsetX, pan.offsetY)) return GestureJudgeResult.REJECT;
+        }
+        return GestureJudgeResult.CONTINUE;
+      })
+      .accessibilityText(this.toneLabels[toneIndex]).enabled(!!this.original)
+      .onChange((v, mode) => this.adjustTone(toneIndex, v, mode))
+  }
+
   private adjust(index: number, value: number, mode: SliderChangeMode): void {
     if (!this.hasMaterials()) return;
+    this.cancelBatchPreload();
     this.values[index] = value;
     this.matched = false;
-    if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) this.process();
+    const active = this.activeItem();
+    if (active && active.uri === this.sourceUri) {
+      applyAdjustmentToItem(active, index, value);
+    }
+    if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
+      if (this.isBatch() && this.syncAll && shouldLiveSyncAdjustment(index)) {
+        for (let i = 0; i < this.batchItems.length; i++) {
+          if (i !== this.activeIndex && applyAdjustmentToItem(this.batchItems[i], index, value)) {
+            this.invalidateLookThumb(this.batchItems[i].id);
+            this.invalidateCachedDerived(this.batchItems[i].id, true, true);
+          }
+        }
+      }
+      this.bumpBatch();
+      this.process();
+    }
+  }
+
+  private resetFilmAdjustment(index: number): void {
+    this.cancelBatchPreload();
+    const resetVal = index === 0 ? 0 : 1;
+    this.values[index] = resetVal;
+    const active = this.activeItem();
+    if (active && active.uri === this.sourceUri) applyAdjustmentToItem(active, index, resetVal);
+    if (this.isBatch() && this.syncAll && shouldLiveSyncAdjustment(index)) {
+      for (let i = 0; i < this.batchItems.length; i++) {
+        if (i !== this.activeIndex && applyAdjustmentToItem(this.batchItems[i], index, resetVal)) {
+          this.invalidateLookThumb(this.batchItems[i].id);
+          this.invalidateCachedDerived(this.batchItems[i].id, true, true);
+        }
+      }
+    }
+    this.bumpBatch();
+    this.process();
+  }
+
+  private adjustTone(toneIndex: number, value: number, mode: SliderChangeMode): void {
+    if (!this.original) return;
+    this.cancelBatchPreload();
+    const next = normalizeToneValue(value);
+    if (this.tone[toneIndex] !== next) {
+      const updated = this.tone.slice();
+      updated[toneIndex] = next;
+      this.tone = updated;
+    }
+    const active = this.activeItem();
+    if (active && active.uri === this.sourceUri) {
+      applyToneToItem(active, toneIndex, next);
+      this.dirty = active.dirty;
+    } else {
+      this.dirty = this.hasMaterials() || this.hasGeometry() || !!this.borderId || hasToneAdjustments(this.tone);
+    }
+    if (mode === SliderChangeMode.Begin || mode === SliderChangeMode.Moving) {
+      this.toneDragging = true;
+      if (this.framed) {
+        void this.processTone(true, true);
+      }
+    } else if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
+      this.toneDragging = false;
+      if (this.isBatch() && this.syncAll) {
+        for (let i = 0; i < this.batchItems.length; i++) {
+          if (i !== this.activeIndex && applyToneToItem(this.batchItems[i], toneIndex, next)) {
+            this.invalidateLookThumb(this.batchItems[i].id);
+            this.invalidateCachedDerived(this.batchItems[i].id, false, true, false, true);
+          }
+        }
+      }
+      this.bumpBatch();
+      void this.processTone(true, false);
+    }
+  }
+
+  private resetTone(toneIndex: number): void {
+    if (!this.original) return;
+    this.cancelBatchPreload();
+    this.toneDragging = false;
+    const updated = this.tone.slice();
+    updated[toneIndex] = 0;
+    this.tone = updated;
+    const active = this.activeItem();
+    if (active && active.uri === this.sourceUri) {
+      applyToneToItem(active, toneIndex, 0);
+      this.dirty = active.dirty;
+    } else {
+      this.dirty = this.hasMaterials() || this.hasGeometry() || !!this.borderId || hasToneAdjustments(this.tone);
+    }
+    if (this.isBatch() && this.syncAll) {
+      for (let i = 0; i < this.batchItems.length; i++) {
+        if (i !== this.activeIndex && applyToneToItem(this.batchItems[i], toneIndex, 0)) {
+          this.invalidateLookThumb(this.batchItems[i].id);
+          this.invalidateCachedDerived(this.batchItems[i].id, false, true, false, true);
+        }
+      }
+    }
+    this.bumpBatch();
+    void this.processTone(true, false);
+  }
+
+  @Builder
+  filmAdjustmentRow(index: number) {
+    Row({space: 8}) {
+      Text(this.labels[index]).width(42).maxLines(1).textAlign(TextAlign.Start)
+        .fontSize(14).fontWeight(FontWeight.Medium).fontColor('#E6E0D9')
+      Column() { this.adjustmentSlider(index) }.layoutWeight(1)
+      Text(this.values[index].toFixed(1) + (index === 0 ? ' EV' : ' ×'))
+        .id('adjust-value-film-' + index)
+        .width(54).textAlign(TextAlign.End).fontSize(13).fontColor('#EFBD70')
+      Button({type: ButtonType.Normal}) {
+        Image($r('app.media.reset_icon')).width(15).height(15)
+      }.id('adjust-reset-film-' + index).height(32).width(32).backgroundColor('#302E2D').borderRadius(CORNER_RADIUS)
+        .accessibilityText('复位' + this.labels[index]).onClick(() => this.resetFilmAdjustment(index))
+    }.height(44).width('100%').margin({top: 4, bottom: 4}).enabled(this.hasMaterials())
+      .opacity(this.hasMaterials() ? 1 : 0.45)
+  }
+
+  @Builder
+  toneAdjustmentRow(toneIndex: number) {
+    Row({space: 8}) {
+      Text(this.toneLabels[toneIndex]).width(42).maxLines(1).textAlign(TextAlign.Start)
+        .fontSize(14).fontWeight(FontWeight.Medium).fontColor('#E6E0D9')
+      Column() { this.toneSlider(toneIndex) }.layoutWeight(1)
+      Text(formatToneValue(this.tone[toneIndex]))
+        .id('adjust-value-' + this.toneIds[toneIndex])
+        .width(54).textAlign(TextAlign.End).fontSize(13).fontColor('#EFBD70')
+      Button({type: ButtonType.Normal}) {
+        Image($r('app.media.reset_icon')).width(15).height(15)
+      }.id('adjust-reset-' + this.toneIds[toneIndex]).height(32).width(32).backgroundColor('#302E2D').borderRadius(CORNER_RADIUS)
+        .accessibilityText('复位' + this.toneLabels[toneIndex]).onClick(() => this.resetTone(toneIndex))
+    }.height(44).width('100%').margin({top: 4, bottom: 4}).enabled(!!this.original)
+      .opacity(this.original ? 1 : 0.45)
   }
 
   @Builder
   adjustments() {
-    ForEach(this.filmProfile(this.film).reversal ? this.labels.slice(0, 3) : this.labels, (label: string, index: number) => {
-      Row({space: 8}) {
-        Text(label).width(28).fontSize(14).fontWeight(FontWeight.Medium).fontColor('#E6E0D9')
-        Column() { this.adjustmentSlider(index) }.layoutWeight(1)
-        Text(this.values[index].toFixed(1) + (index === 0 ? ' EV' : ' ×'))
-          .width(54).textAlign(TextAlign.End).fontSize(13).fontColor('#EFBD70')
-        Button({type: ButtonType.Normal}) {
-          Image($r('app.media.reset_icon')).width(15).height(15)
-        }.height(32).width(32).backgroundColor('#302E2D').borderRadius(CORNER_RADIUS)
-          .accessibilityText('复位' + label).onClick(() => {
-            this.values[index] = index === 0 ? 0 : 1; this.process();
-          })
-      }.height(44).width('100%').margin({top: 4, bottom: 4}).enabled(this.hasMaterials())
-    })
+    if (this.isBatch() && this.syncAll) {
+      Text('整组模式下，曝光仍按单张调节；其余参数同步整组')
+        .id('adjust-batch-sync-hint')
+        .fontSize(11).fontColor('#BEB5AA').width('100%').padding({ left: 2, right: 2, bottom: 4 })
+    }
+    this.filmAdjustmentRow(0)
+    this.toneAdjustmentRow(0)
+    this.toneAdjustmentRow(1)
+    this.toneAdjustmentRow(2)
+    this.filmAdjustmentRow(1)
+    this.filmAdjustmentRow(2)
+    if (!this.filmProfile(this.film).reversal) {
+      this.filmAdjustmentRow(3)
+    }
   }
 
   @Builder
   borderCard(border: FrameBorder, grid: boolean) {
     FrameBorderCard({
-      preset: border, getSource: () => this.framingFor(border) ? this.preview ?? this.original : this.borderBase(),
+      preset: border, getSource: () => this.framingFor(border) ? this.effectiveFull() : this.borderBase(),
       getFraming: () => this.framingFor(border), getFilm: () => this.borderFilm(this.goodFilm),
       sourceRevision: this.borderSourceRevision, selected: this.borderId === border.id,
       cardWidth: grid ? Math.max(60, (this.borderListWidth - 16) / 3) : this.borderStripWidth(),
@@ -1717,7 +4449,7 @@ struct Index {
         if (option.border) {
           FrameBorderCard({
             preset: option.border, previewOnly: true, sourceRevision: this.borderSourceRevision,
-            getSource: () => this.framingFor(option.border!) ? this.preview ?? this.original : this.borderBase(),
+            getSource: () => this.framingFor(option.border!) ? this.effectiveFull() : this.borderBase(),
             getFraming: () => this.framingFor(option.border!), getFilm: () => this.borderFilm(this.goodFilm)
           })
         } else if (option.stock) {
@@ -1768,6 +4500,43 @@ struct Index {
   }
 
   @Builder
+  batchControlBar() {
+    Row({ space: 8 }) {
+      Row({ space: 2 }) {
+        Button('单张', { type: ButtonType.Normal })
+          .id('batch-scope-single')
+          .height(26).padding({ left: 12, right: 12 }).borderRadius(6)
+          .fontSize(11.5).fontWeight(!this.syncAll ? FontWeight.Bold : FontWeight.Regular)
+          .fontColor(!this.syncAll ? '#F5EFE8' : '#9E978F')
+          .backgroundColor(!this.syncAll ? '#3D3A37' : Color.Transparent)
+          .accessibilityText('单张模式，仅调整当前第 ' + (this.activeIndex + 1) + ' 张照片')
+          .onClick(() => this.setBatchSyncMode(false))
+        Button('整组', { type: ButtonType.Normal })
+          .id('batch-scope-all')
+          .height(26).padding({ left: 12, right: 12 }).borderRadius(6)
+          .fontSize(11.5).fontWeight(this.syncAll ? FontWeight.Bold : FontWeight.Regular)
+          .fontColor(this.syncAll ? '#FFDA9E' : '#9E978F')
+          .backgroundColor(this.syncAll ? '#54432E' : Color.Transparent)
+          .accessibilityText('整组模式，同步调整本组 ' + this.batchItems.length + ' 张照片，曝光和裁切保持独立')
+          .onClick(() => this.setBatchSyncMode(true))
+      }.padding(2).borderRadius(8).backgroundColor('#171718')
+        .border({ width: 1, color: this.syncAll ? '#6E5838' : '#353331', radius: 8 })
+
+      Blank().layoutWeight(1)
+
+      Button('应用至同组', { type: ButtonType.Normal })
+        .id('batch-apply-others')
+        .height(30).padding({ left: 10, right: 10 }).borderRadius(8)
+        .fontSize(11.5).fontWeight(FontWeight.Medium).fontColor('#FFDA9E')
+        .backgroundColor('#2E2A25')
+        .border({ width: 1, color: '#5A4A33', radius: 8 })
+        .accessibilityText('将当前第 ' + (this.activeIndex + 1) + ' 张的冲印设置应用到同组其他 ' +
+          (this.batchItems.length - 1) + ' 张照片')
+        .onClick(() => this.openSyncSheet(this.activeIndex))
+    }.width('100%').height(34).margin({ bottom: 4 }).id('batch-control-bar')
+  }
+
+  @Builder
   bottomPanel() {
     Column() {
       Button({type: ButtonType.Normal}) { Rect().width(36).height(4).radius(2).fill('#AEAAA3') }
@@ -1796,6 +4565,9 @@ struct Index {
           TapGesture().onAction(() => this.snapPanel(this.tab === BORDER_TAB && this.panel === 2 ? 1 : (this.panel + 1) % 3))
         ))
       if (this.panelPosition > 0.02 || this.panel !== 0) {
+        if (this.isBatch()) {
+          this.batchControlBar()
+        }
         this.materialTabs()
         if (this.tab === BORDER_TAB) {
           this.borderPicker(false)
@@ -1824,6 +4596,9 @@ struct Index {
   @Builder
   sidePanel() {
     Column() {
+      if (this.isBatch()) {
+        this.batchControlBar()
+      }
       this.materialTabs()
       if (this.tab === BORDER_TAB) {
         this.borderPicker(true)
@@ -1834,20 +4609,30 @@ struct Index {
         this.materials(true)
       }
     }.width(Math.min(400, Math.max(268, this.windowWidth * 0.38))).height('100%')
-      .padding({left: 12, right: 12, bottom: 8}).backgroundColor('#201F20').borderRadius(CORNER_RADIUS).clip(true).enabled(!this.busy)
+      .padding({left: 12, right: 12, top: this.isBatch() ? 8 : 0, bottom: 8}).backgroundColor('#201F20')
+      .borderRadius(CORNER_RADIUS).clip(true).enabled(!this.busy)
   }
 
   @Builder
   importMenu() {
     Menu() {
+      if (this.batchItems.length >= 1 && this.batchItems.length < BATCH_MAX_PHOTOS) {
+        MenuItem({content: '从相册添加照片'}).contentFontColor('#F2ECE5')
+          .enabled((!this.busy || this.importing) && !this.exportModalOpen && !!this.assets)
+          .onClick(() => { this.choosePhoto(undefined, true); })
+        MenuItem({content: '从文件添加照片'}).contentFontColor('#F2ECE5')
+          .enabled((!this.busy || this.importing) && !this.exportModalOpen && !!this.assets)
+          .onClick(() => { this.chooseFile(true); })
+      }
       MenuItem({content: '从相册选择'}).contentFontColor('#F2ECE5')
-        .enabled((!this.busy || this.importing) && !!this.assets)
+        .enabled((!this.busy || this.importing) && !this.exportModalOpen && !!this.assets)
         .onClick(() => { this.choosePhoto(); })
       MenuItem({content: '从文件选择'}).contentFontColor('#F2ECE5')
-        .enabled((!this.busy || this.importing) && !!this.assets)
+        .enabled((!this.busy || this.importing) && !this.exportModalOpen && !!this.assets)
         .onClick(() => { this.chooseFile(); })
-      MenuItem({content: '设置'}).contentFontColor('#F2ECE5').enabled(!this.busy || this.importing)
+      MenuItem({content: '设置'}).contentFontColor('#F2ECE5').enabled((!this.busy || this.importing) && !this.exportModalOpen)
         .onClick(() => {
+          this.cancelBatchPreload();
           this.stopImport();
           this.stopPreview(true);
           this.getUIContext().getRouter().pushUrl({url: 'pages/Settings'});
@@ -1860,26 +4645,69 @@ struct Index {
     Stack() {
     Column() {
       if (this.choosingPhoto) {
-        FormatPhotoPicker({onCancel: () => this.cancelPhoto(), onConfirm: (uri: string) => this.confirmPhoto(uri)})
+        FormatPhotoPicker({
+          maxCount: this.pickerMaxCount,
+          appendMode: this.pickerAppendMode,
+          recipeLabel: this.pickerRecipeLabel(),
+          onCancel: () => this.cancelPhoto(),
+          onConfirm: (uris: string[]) => this.confirmPhotos(uris)
+        })
+      } else if (this.overviewOpen && this.isBatch()) {
+        BatchContactSheet({
+          items: $batchItems,
+          activeIndex: this.activeIndex,
+          batchRevision: this.batchRevision,
+          thumbRevision: this.thumbRevision,
+          wide: this.wide(),
+          getThumb: (id: string) => this.getItemThumb(id),
+          stockShortName: (id: string) => {
+            const stock = this.films.find((s: Stock) => s.id === id);
+            return stock ? this.shortName(stock) : id;
+          },
+          onClose: () => { this.overviewOpen = false; },
+          onJumpToItem: (index: number) => {
+            this.overviewOpen = false;
+            void this.switchToPhoto(index);
+          },
+          onAddMore: () => {
+            this.overviewOpen = false;
+            this.choosePhoto(undefined, true);
+          },
+          onSyncToSelected: (selectedIndices: number[]) => {
+            this.openSyncSheet(this.activeIndex, selectedIndices);
+          },
+          onRemoveSelected: (selectedIndices: number[]) => {
+            this.removeBatchItems(selectedIndices);
+          },
+          onExportSelected: (selectedIndices: number[]) => {
+            this.openExportConfirm(selectedIndices);
+          }
+        })
       } else if (this.framingOpen && this.original) {
         CropEditor({
-          photo: this.preview ?? this.original,
+          photo: this.effectiveFull(),
           sourceWidth: this.rawRotation ? this.heightPx : this.widthPx,
           sourceHeight: this.rawRotation ? this.widthPx : this.heightPx,
           geometry: this.framingFor(this.currentBorder()) ?? this.defaultFraming(),
           borderFraming: true,
           resetGeometry: () => this.defaultFraming(),
           onOpenCrop: () => { this.framingOpen = false; this.cropOpen = true; },
-          onCancel: () => { this.framingOpen = false; },
+          onCancel: () => {
+            this.framingOpen = false;
+            if (this.isBatch()) this.scheduleBatchPreload(260);
+          },
           onApply: (geometry: PhotoGeometry) => this.applyBorderFraming(geometry)
         })
       } else if (this.cropOpen && this.original) {
         CropEditor({
-          photo: this.preview ?? this.original,
+          photo: this.effectiveFull(),
           sourceWidth: this.rawRotation ? this.heightPx : this.widthPx,
           sourceHeight: this.rawRotation ? this.widthPx : this.heightPx,
           geometry: this.geometry,
-          onCancel: () => { this.cropOpen = false; },
+          onCancel: () => {
+            this.cropOpen = false;
+            if (this.isBatch()) this.scheduleBatchPreload(260);
+          },
           onApply: (geometry: PhotoGeometry) => this.applyGeometry(geometry)
         })
       } else {
@@ -1897,7 +4725,18 @@ struct Index {
           Span('Spektra').fontColor('#F1EDE7')
           Span('Lab').fontColor('#EAB668')
         }.fontSize(18).fontWeight(FontWeight.Bold).textAlign(TextAlign.Center).layoutWeight(1)
-        if (this.original) {
+        if (this.isBatch()) {
+          Button('导出 (' + this.batchItems.length + ')', {type: ButtonType.Normal})
+            .height(34).constraintSize({minWidth: 78}).padding({left: 12, right: 12})
+            .borderRadius(CORNER_RADIUS).backgroundColor('#EFBD70')
+            .fontSize(14).fontWeight(FontWeight.Medium).fontColor('#32271D')
+            .enabled((!this.busy || this.importing) && !this.exportModalOpen)
+            .onClick(() => {
+              const all: number[] = [];
+              for (let i = 0; i < this.batchItems.length; i++) all.push(i);
+              this.openExportConfirm(all);
+            })
+        } else if (this.original) {
           SaveButton({icon: SaveIconStyle.LINES, text: SaveDescription.SAVE, buttonType: ButtonType.Normal})
             .width(78).height(34).borderRadius(CORNER_RADIUS).backgroundColor('#EFBD70')
             .iconSize(16).iconColor('#32271D').fontSize(14).fontColor('#32271D').textIconSpace(6)
@@ -1922,6 +4761,11 @@ struct Index {
               DevelopingFilm({prominent: true, label: '正在导入'})
             }.width('100%').layoutWeight(1).backgroundColor('#000000')
           } else if (this.original) { this.photo() }
+          else if (this.batchItems.length > 0) {
+            Stack({alignContent: Alignment.Center}) {
+              Text('当前照片无法读取，可切换其他照片或移出本组').fontSize(14).fontColor('#E58C5A')
+            }.width('100%').layoutWeight(1)
+          }
           else {
             HomeGallery({ready: !this.busy && !this.rendering && this.assets.length > 0,
               currentIndex: $homeCardIndex, onSelect: (recipe: HomeRecipe) => this.choosePhoto(recipe)})
@@ -1940,8 +4784,25 @@ struct Index {
               }
             }
           }
+          if (this.isBatch() && (this.wide() || (this.panel < 2 && this.panelPosition < 1.5))) {
+            BatchFilmstrip({
+              items: $batchItems,
+              activeIndex: this.activeIndex,
+              syncAll: this.syncAll,
+              batchRevision: this.batchRevision,
+              thumbRevision: this.thumbRevision,
+              disabled: !!this.exportAttempt || this.exportModalOpen,
+              getThumb: (id: string) => this.getItemThumb(id),
+              onSelect: (index: number) => { void this.switchToPhoto(index); },
+              onOpenOverview: () => { this.overviewOpen = true; },
+              onAddMore: () => { this.choosePhoto(undefined, true); },
+              onOpenSyncSheet: (sourceIndex: number) => { this.openSyncSheet(sourceIndex); },
+              onResetItem: (index: number) => { this.resetBatchItem(index); },
+              onRemoveItem: (index: number) => { this.removeBatchItems([index]); }
+            }).margin(this.wide() ? { top: 8, right: 10 } : { left: 10, right: 10, top: 6, bottom: 6 })
+          }
         }.layoutWeight(1).width('100%').height('100%')
-        if (this.original) {
+        if (this.original || this.batchItems.length > 0) {
           if (this.wide()) { this.sidePanel() } else { this.bottomPanel() }
         }
       }.width('100%').layoutWeight(1)
@@ -1954,8 +4815,63 @@ struct Index {
         this.updateMaterialOrderHint();
       }).backgroundColor('#171819')
       .padding({top: this.topInset + 'px', left: this.leftInset + 'px', right: this.rightInset + 'px',
-        bottom: !this.choosingPhoto && !this.cropOpen && !this.framingOpen && this.original && !this.wide() ? 0 : this.bottomInset + 'px'})
-      AppUpdates({ready: !this.busy && !this.rendering && !this.original && !this.choosingPhoto && !!this.assets})
+        bottom: !this.choosingPhoto && !this.cropOpen && !this.framingOpen && !this.overviewOpen &&
+          (!!this.original || this.batchItems.length > 0) && !this.wide() ? 0 : this.bottomInset + 'px'})
+      AppUpdates({ready: !this.busy && !this.rendering && !this.original && this.batchItems.length === 0 && !this.choosingPhoto && !!this.assets})
+      if (this.syncSheetOpen && this.batchItems[this.syncSourceIndex]) {
+        BatchSyncSheet({
+          sourceIndex: this.syncSourceIndex,
+          sourceHasMaterials: hasBatchMaterials(this.batchItems[this.syncSourceIndex]),
+          sourceFilmLabel: this.batchItems[this.syncSourceIndex].film
+            ? this.shortName(this.filmProfile(this.batchItems[this.syncSourceIndex].film)) : '',
+          sourcePaperLabel: this.batchItems[this.syncSourceIndex].paper
+            ? this.shortName(this.papers.find((s: Stock) => s.id === this.batchItems[this.syncSourceIndex].paper) ?? this.papers[0]) : '',
+          sourceReversal: this.batchItems[this.syncSourceIndex].film
+            ? this.filmProfile(this.batchItems[this.syncSourceIndex].film).reversal : false,
+          sourceValues: this.batchItems[this.syncSourceIndex].values.slice(),
+          sourceTone: this.batchItems[this.syncSourceIndex].tone.slice(),
+          sourceBorderLabel: (this.borders.find((b: FrameBorder) => b.id === this.batchItems[this.syncSourceIndex].borderId) ?? NO_FRAME).name,
+          sourceCropRatio: this.batchItems[this.syncSourceIndex].geometry.ratio,
+          targetCount: this.syncTargetIndices.length,
+          targetDescription: this.syncTargetDescription,
+          onCancel: () => { this.syncSheetOpen = false; },
+          onApply: (options: SyncOptions) => { void this.applySelectiveSync(options); }
+        })
+      }
+      if (this.exportModalOpen) {
+        BatchExportModal({
+          modalState: this.exportModalState,
+          exportFormat: this.exportFormat,
+          exportQuality: this.exportQuality,
+          targetCount: this.exportSummary.targetIndices.length,
+          exportableCount: this.exportSummary.exportableIndices.length,
+          skippedRawCount: this.exportSummary.skippedRawIndices.length,
+          skippedUneditedCount: this.exportSummary.skippedUneditedIndices.length,
+          skippedFailedCount: this.exportSummary.skippedFailedIndices.length,
+          currentStep: this.exportCurrentStep,
+          totalSteps: this.exportTotalSteps,
+          savedCount: this.exportSavedCount,
+          failedCount: this.exportFailedCount,
+          cancelledRemaining: this.exportCancelledRemaining,
+          currentName: this.exportCurrentName,
+          currentStockLabel: this.exportCurrentStockLabel,
+          currentStage: this.exportCurrentStage,
+          thumbRevision: this.thumbRevision,
+          failedNamesText: this.exportFailedNamesText,
+          errorMessage: this.exportModalError,
+          getCurrentThumb: () => this.getItemThumb(this.exportCurrentId),
+          onSelectQuality: (q: ExportQuality) => { void this.selectExportQualityInline(q); },
+          onStartExport: () => { void this.runBatchExport(this.exportSummary.exportableIndices.slice()); },
+          onResumeGrant: () => { this.resumeBatchGrant(); },
+          onRetryFailed: () => { void this.runBatchExport(this.exportFailedIndices.slice()); },
+          onCancelExport: () => { this.cancelBatchExport(); },
+          onClose: () => {
+            if (this.exportModalState === 'confirm' || this.exportModalState === 'done') {
+              this.exportModalOpen = false;
+            }
+          }
+        })
+      }
       if (this.saveHelpOpen) {
         Column() {
           Text(this.hasMaterials() ? '保存时，SpektraLab 会按照片的原始分辨率重新冲印，将胶片色彩、颗粒、光晕等效果计算到完整画面中，再生成照片并写入相册。原图的像素越多，处理时间通常越长。' :
