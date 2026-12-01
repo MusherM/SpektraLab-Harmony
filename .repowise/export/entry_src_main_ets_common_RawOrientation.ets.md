@@ -6,7 +6,7 @@
 
 `RawOrientation.ets` 定义了 `orientedPixelMap` 和 `rawPreviewRotation`。 该文件 被 `entry/src/main/ets/common/PhotoGeometry.ets` 和 `entry/src/main/ets/pages/Index.ets` 导入。
 
-该文件 导入了 `entry/src/main/ets/common/RawOrientationRules.ets`。 该文件 属于 Utility 层，并被其他层导入。
+该文件 导入了 `entry/src/main/ets/common/RawOrientationRules.ets`。 该文件 属于 照片编辑工具 层，并被其他层导入。
 
 ## 公共 API
 

@@ -6,7 +6,7 @@
 
 `raw_display.hpp` 定义了 `display_linear`, `display_gain`, `display_pixel` 和 `harmony_raw`。 该文件 被 `native/editor_module.cpp` 和 `scripts/test-raw-display.cpp` 导入。
 
-该文件 属于 Application 层，并被其他层导入。
+该文件 属于 发布记录与应用 层，并被其他层导入。
 
 ## 公共 API
 
@@ -22,7 +22,7 @@
 
 ## 变更历史
 
-历史共有 3 次提交，近 90 天有 3 次。 最近一次提交于 2026-11-25。 **Musher** 编写了当前 83% 的代码行（占提交数的 67%）。 该文件是本仓库的变更热点之一。
+历史共有 3 次提交，近 90 天有 3 次。 最近一次提交于 2026-11-25。 **Musher** 编写了当前 83% 的代码行（占提交数的 67%）。
 
 ## 共同变更
 
