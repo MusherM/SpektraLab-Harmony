@@ -9,6 +9,13 @@ import { BorderFraming, centeredBorderFraming } from '../common/BorderFraming';
 import { materialOrder, moveVisibleMaterial } from '../common/MaterialOrder';
 import { preferences } from '@kit.ArkData';
 import { horizontalAdjustment } from '../common/InteractionRules';
+import {
+  computeWordmarkHoldProgress,
+  isWordmarkTouchCancelled,
+  shouldPulseWordmarkHoldHint,
+  shouldTriggerWordmarkCredits
+} from '../common/CreditsRules';
+import { vibrator } from '@kit.SensorServiceKit';
 import { AppLog } from '../common/AppLog';
 import { AppReviewService } from '../common/AppReviewService';
 import { exportMime, exportExtension } from '../common/ExportFormat';
@@ -343,11 +350,15 @@ struct Index {
     }
   }
 
-  onPageHide(): void { this.cancelReviewPrompt(); }
+  onPageHide(): void {
+    this.cancelReviewPrompt();
+    this.cancelWordmarkHold();
+  }
 
   aboutToDisappear(): void {
     this.editorActive = false;
     this.cancelReviewPrompt();
+    this.cancelWordmarkHold();
     this.cancelRawPredecode();
     this.stopImport();
     this.importRevision++;
@@ -3108,6 +3119,90 @@ struct Index {
     }
   }
 
+  @State private wordmarkHoldProgress: number = 0;
+  private wordmarkHoldTimer: number = -1;
+  private wordmarkHoldStartMs: number = 0;
+  private wordmarkHoldOriginX: number = 0;
+  private wordmarkHoldOriginY: number = 0;
+  private wordmarkHoldHintPulsed: boolean = false;
+  private wordmarkSoftHaptic: boolean = false;
+
+  private pulseWordmarkHaptic(): void {
+    if (this.wordmarkSoftHaptic) {
+      vibrator.startVibration(
+        { type: 'preset', effectId: vibrator.HapticFeedback.EFFECT_SOFT, count: 1 },
+        { usage: 'touch' }
+      ).catch(() => {});
+    } else {
+      vibrator.startVibration({ type: 'time', duration: 10 }, { usage: 'touch' }).catch(() => {});
+    }
+  }
+
+  private wordmarkLabColor(): string {
+    const p = this.wordmarkHoldProgress;
+    const r = Math.round(0xEA + (0xFF - 0xEA) * p);
+    const g = Math.round(0xB6 + (0xF2 - 0xB6) * p);
+    const b = Math.round(0x68 + (0xCC - 0x68) * p);
+    const hex = (n: number): string => n.toString(16).padStart(2, '0');
+    return '#' + hex(r) + hex(g) + hex(b);
+  }
+
+  private cancelWordmarkHold(): void {
+    if (this.wordmarkHoldTimer !== -1) {
+      clearInterval(this.wordmarkHoldTimer);
+      this.wordmarkHoldTimer = -1;
+    }
+    this.wordmarkHoldStartMs = 0;
+    this.wordmarkHoldHintPulsed = false;
+    if (this.wordmarkHoldProgress !== 0) {
+      this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, () => {
+        this.wordmarkHoldProgress = 0;
+      });
+    }
+  }
+
+  private startWordmarkHold(x: number, y: number): void {
+    if (this.exportModalOpen || this.cropOpen || this.syncSheetOpen) return;
+    this.cancelWordmarkHold();
+    vibrator.isSupportEffect(vibrator.HapticFeedback.EFFECT_SOFT).then((ok: boolean) => {
+      this.wordmarkSoftHaptic = ok;
+    }).catch(() => {});
+    this.wordmarkHoldStartMs = Date.now();
+    this.wordmarkHoldOriginX = x;
+    this.wordmarkHoldOriginY = y;
+    this.wordmarkHoldHintPulsed = false;
+    this.wordmarkHoldTimer = setInterval(() => {
+      if (!this.editorActive || this.wordmarkHoldStartMs === 0) {
+        this.cancelWordmarkHold();
+        return;
+      }
+      const elapsed = Date.now() - this.wordmarkHoldStartMs;
+      this.wordmarkHoldProgress = computeWordmarkHoldProgress(elapsed);
+      if (shouldPulseWordmarkHoldHint(elapsed, this.wordmarkHoldHintPulsed, false)) {
+        this.wordmarkHoldHintPulsed = true;
+        this.pulseWordmarkHaptic();
+      }
+      if (shouldTriggerWordmarkCredits(elapsed, false)) {
+        this.cancelWordmarkHold();
+        this.pulseWordmarkHaptic();
+        this.getUIContext().getRouter().pushUrl({ url: 'pages/Credits' }).catch(() => {});
+      }
+    }, 40);
+  }
+
+  private handleWordmarkTouch(event: TouchEvent): void {
+    const touch = event.touches && event.touches.length > 0 ? event.touches[0] : undefined;
+    if (event.type === TouchType.Down && touch) {
+      this.startWordmarkHold(touch.windowX, touch.windowY);
+    } else if (event.type === TouchType.Move && touch && this.wordmarkHoldStartMs > 0) {
+      if (isWordmarkTouchCancelled(touch.windowX - this.wordmarkHoldOriginX, touch.windowY - this.wordmarkHoldOriginY)) {
+        this.cancelWordmarkHold();
+      }
+    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      this.cancelWordmarkHold();
+    }
+  }
+
   @State private cardWidth: number = 108;
   private lastColorPaper: string = DEFAULT_PAPER;
   @State private filmOrder: string[] = [];
@@ -4723,8 +4818,16 @@ struct Index {
             backgroundColor: '#292829', backgroundBlurStyle: BlurStyle.NONE})
         Text() {
           Span('Spektra').fontColor('#F1EDE7')
-          Span('Lab').fontColor('#EAB668')
+          Span('Lab').fontColor(this.wordmarkLabColor())
+            .textShadow(this.wordmarkHoldProgress > 0 ? {
+              radius: 4 + 12 * this.wordmarkHoldProgress,
+              color: '#AAEFBD70',
+              offsetX: 0,
+              offsetY: 0
+            } : { radius: 0, color: Color.Transparent, offsetX: 0, offsetY: 0 })
         }.fontSize(18).fontWeight(FontWeight.Bold).textAlign(TextAlign.Center).layoutWeight(1)
+          .height('100%').id('top-wordmark')
+          .onTouch((event: TouchEvent) => this.handleWordmarkTouch(event))
         if (this.isBatch()) {
           Button('导出 (' + this.batchItems.length + ')', {type: ButtonType.Normal})
             .height(34).constraintSize({minWidth: 78}).padding({left: 12, right: 12})
