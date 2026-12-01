@@ -1,0 +1,70 @@
+{
+  "version": "2.1.0",
+  "version_code": 16,
+  "previous": "2.0.0",
+  "repository": "MusherM/SpektraLab-Harmony",
+  "source": "0e16823a1d7f0e4b43aa8a9e428e33a41385610f",
+  "date": "2026-12-01 22:14",
+  "app": {
+    "profile_type": "release",
+    "distribution": "app_gallery",
+    "signature": "verified"
+  },
+  "changes": [
+    "- **多图印样与极速切图**：一次最多导入 20 张照片，支持底部胶片条切换、「单张 / 整组」调整（整组同步胶片、相纸、边框、暗房效果与调色参数，曝光与裁切保持独立）、按项「应用至同组」及「印样总览」批量导出；相邻照片在后台按浏览方向提前预渲染，翻片切换实测最快约 2 ms。",
+    "- **色温、对比度与饱和度**：在「调整」栏新增「色温」「对比度」「饱和度」独立滑条，支持实时预览、单滑条独立复位与整组同步，并随暗房效果精确导出。",
+    "- **逐版本更新日志**：移除顶部与正文多余装饰气泡，窗口上方按单个正式版本逐一提供切换按钮（2.1.0 至 0.1.0 共 15 个版本，默认选中 2.1.0），有图版本配对应实拍截图、早期无图版本清爽展示文字要点，表述精简面向用户。"
+  ],
+  "checks": [
+    "本机全部 15 项 ArkTS 规则回归脚本（含无多余气泡断言、15 个单版本号逐一校验、默认选中 2.1.0、早期纯文字版本支持、未知版本号回退与媒体映射完整性校验）与 C++ test-raw-display 全部通过。",
+    "HarmonyOS 7.0.0（API 26，arm64-v8a）模拟器验收新版更新日志弹窗：顶部无多余气泡，仅展示标题与 15 个单版本号切换按钮，实测默认 2.1.0、点击 2.0.0 / 1.7.0（带图）及横滑点击 1.0.0（纯文字）切换流畅并自动回顶。",
+    "已在 HUAWEI Mate 70 Air（真机）覆盖安装 2.1.0（16）调试签名包并成功启动 EntryAbility，进程与版本校验正常。",
+    "使用候选干净工作区提交 0e16823 与签名发行 APP 绑定运行五组 RAW 方向验收（canon-cr2、nikon-nef、sony-arw、fuji-raf 与华为竖拍 DNG），全部通过。",
+    "release 未签名 HAP 与发行 APP 均包含全部 41 款边框所需的 37 张图层且校验值与 2.0.0 一致，亦包含新增的 release_note_07_tone.jpg 与 release_note_08_crop.jpg 配图。",
+    "发行 APP 内的 ArkTS 字节码（ets/modules.abc）和原生库（libspektralab.so）与 release 未签名 HAP 逐字节一致；发行 APP 验签通过，profile 类型为 release，渠道为 app_gallery。",
+    "AppGallery 鉴权、应用匹配、上传权限（doctor）与冻结材料清单（check）校验通过。"
+  ],
+  "raw_orientation": [
+    {
+      "id": "canon-cr2",
+      "rotation": 0,
+      "score": 0.98712
+    },
+    {
+      "id": "nikon-nef",
+      "rotation": 0,
+      "score": 0.994309
+    },
+    {
+      "id": "sony-arw",
+      "rotation": 0,
+      "score": 0.991985
+    },
+    {
+      "id": "fuji-raf",
+      "rotation": 0,
+      "score": 0.912038
+    },
+    {
+      "id": "huawei-dng",
+      "rotation": 90,
+      "score": 0.965726
+    }
+  ],
+  "digests": {
+    "release 未签名 HAP": "4b152270f35559e775944bd755cf1becb4f8b68e86f42a92722e860ca7001d85",
+    "发行签名 APP": "f91a982ee0d8583d4dbb05e80b32f8a8a7c341e058fa2dea8795d81ce922a95f",
+    "中文更新日志": "f402126ec2336a4a935dd006c9aec774c822ae5a78aadc6336dbdcc3d6f03f9b",
+    "完整材料清单": "dcbb6a9a3d3b799323e753a550fa1cf00bc8c36ef25348a7c085187792b3adc4",
+    "RAW 方向验收记录": "7f27c2a8d7484124f8f6b906894abc8c719ece99096713dca11cefa205f86c3e",
+    "边框资源清单": "80d498bef7d7d9edad1bd4eadb7d780bcd2b9f4bb38aaf5b62b512d8eafe11d7"
+  },
+  "screenshots": {
+    "evidence/2.1.0-r3/emu-release-notes-210.jpg": "c91f15b9c27e9ef0ab31583a4a5e52cff71e573bc89c0b95ea2225ed2a434bdb",
+    "evidence/2.1.0-r3/emu-release-notes-200.jpg": "05c82582501b2bc2a5f5b0f32d8216f165fd27cacbefe0ea72043568714b836c",
+    "evidence/2.1.0-r3/emu-release-notes-170.jpg": "129975d3aaf34603337da3971d6d4ceee7e6074ed73d512d22b4fd569b563fab",
+    "evidence/2.1.0-r3/emu-release-notes-100.jpg": "af77bcd6c1d6e7b0e18b8e625ac58b9aa115b946b0d05b4d8991268ef6b9f006",
+    "evidence/2.1.0-r3/emu-tone-adjust.jpg": "2cdcee39978e7a7e963bd9587e77236125555953a186d907d56d7eb66000d867"
+  },
+  "store_notes": "多图印样与极速切图。一次最多导入 20 张照片，支持底部胶片条切换、「单张 / 整组」调整、按项「应用至同组」及「印样总览」批量导出；相邻照片在后台按浏览方向提前预渲染，翻片切换无需等待。\n色温、对比度与饱和度。在「调整」栏新增「色温」「对比度」「饱和度」独立滑条，支持实时预览、单滑条独立复位与整组同步，并随暗房效果精确导出。\n图文更新日志。升级后首次打开自动弹出图文「更新日志」，回顾自 0.1.0 以来的功能演进与本次更新；也可在设置页点「更新日志」随时重看。"
+}

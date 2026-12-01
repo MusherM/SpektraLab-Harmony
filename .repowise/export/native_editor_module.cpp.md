@@ -6,7 +6,7 @@
 
 `editor_module.cpp` 定义了 `registerSpektraLab`。
 
-该文件 导入了 `native/raw_decode.hpp`, `native/raw_display.hpp` 和 `native/render_quality.hpp`。 该文件 属于 发布记录 层，是该层的入口点。
+该文件 导入了 `native/raw_decode.hpp`, `native/raw_display.hpp` 和 `native/render_quality.hpp`。 该文件 属于 版本发布记录 层，是该层的入口点。
 
 ## 公共 API
 
