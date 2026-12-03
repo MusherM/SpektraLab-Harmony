@@ -622,6 +622,7 @@ struct Index {
   @State private extentX: number = 0;
   @State private extentY: number = 0;
   private version: number = 0;
+  private materialRequest: number = 0;
   private dirty: boolean = false;
   private retryFilm: string = '';
   private retryPaper: string = '';
@@ -3732,6 +3733,7 @@ struct Index {
       this.photoCache.delete(targetId);
       this.photoCacheLru.remove(targetId);
       const canUseCached = isFinalLayerReady(item, this.snapshotForCachedEntry(cachedHit), this.expectedKeysForItem(item)) ||
+        (!!cachedHit.input && hasBatchMaterials(item)) ||
         (!!cachedHit.original && (!!cachedHit.input || (!cachedHit.originalFromDisk && !cachedHit.linear && cachedHit.rawRotation === 0)));
       if (canUseCached) {
         if (!stashedPrev && this.stagePhotoId !== targetId) {
@@ -4179,14 +4181,14 @@ struct Index {
     this.cancelActiveDerivedHydration();
     this.version++;
     nativeEngine.cancelOperation(this.previewOperation);
-    if (!this.hasStagePhoto() || !this.hasMaterials()) return;
+    if (!this.stagePhotoId || (!this.hasStagePhoto() && !this.input) || !this.hasMaterials()) return;
     this.matched = false;
     this.rendering = true;
     this.message = '正在冲印';
     this.previewMarkDirty = markDirty;
     if (this.renderInFlight) return;
     this.renderInFlight = true;
-    while (this.editorActive && this.rendering && this.hasStagePhoto() && this.hasMaterials()) {
+    while (this.editorActive && this.rendering && this.stagePhotoId && this.hasMaterials()) {
       const version = this.version;
       if (!this.input) {
         const ok = await this.ensureActiveStageHydrated({ needInput: true, needOriginal: true }).catch(() => false);
@@ -5320,13 +5322,14 @@ struct Index {
   private hasMaterials(): boolean { return this.film.length > 0 && this.paper.length > 0; }
 
   private async clearMaterials(syncOthers: boolean = true): Promise<void> {
+    const request = ++this.materialRequest;
     this.cancelBatchPreload();
     this.cancelActiveDerivedHydration();
     this.stopPreview(false);
-    if (!this.original && this.hasStagePhoto()) {
+    if ((!this.original || this.stageOriginalFromDisk) && this.hasStagePhoto()) {
       const targetId = this.stagePhotoId;
       const ok = await this.ensureActiveStageHydrated({ needOriginal: true });
-      if (!ok || !this.editorActive || this.stagePhotoId !== targetId) return;
+      if (!ok || !this.editorActive || this.stagePhotoId !== targetId || request !== this.materialRequest) return;
     }
     this.film = ''; this.paper = ''; this.lastColorPaper = DEFAULT_PAPER;
     this.values = [0, 1, 1, 1];
@@ -5389,6 +5392,7 @@ struct Index {
   private pick(stock: Stock): void {
     if (this.busy || !this.hasStagePhoto()) return;
     if (!stock.id) { void this.clearMaterials(true); return; }
+    this.materialRequest++;
     if (this.selected(stock)) return;
     this.cancelBatchPreload();
     const active = this.activeItem();
