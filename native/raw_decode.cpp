@@ -2,18 +2,22 @@
 #include <libraw/libraw.h>
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <filesystem>
 #include <future>
 #include <limits>
+#include <malloc.h>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <unistd.h>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -49,10 +53,150 @@ int64_t libraw_flip_index(int row, int col, int flip, int iheight, int iwidth) {
     return int64_t(row) * int64_t(iwidth) + int64_t(col);
 }
 
+void trim_worker_heap() {
+#ifdef M_DELAYED_FREE
+    mallopt(M_DELAYED_FREE, M_DELAYED_FREE_DISABLE);
+#endif
+#ifdef M_FLUSH_THREAD_CACHE
+    mallopt(M_FLUSH_THREAD_CACHE, 0);
+#ifdef _OPENMP
+#pragma omp parallel
+    {
+        mallopt(M_FLUSH_THREAD_CACHE, 0);
+    }
+#endif
+#endif
+}
+
+// Buffered pread()-backed LibRaw datastream: streams directly from an open fd
+// with a 256 KB window without mutating the fd offset or copying 30-50 MB into RAM.
+class FdDatastream final : public LibRaw_abstract_datastream {
+public:
+    FdDatastream(int fd, uint64_t fsize)
+        : fd_(fd), size_(static_cast<INT64>(fsize)), pos_(0), buf_start_(0), buf_end_(0), eof_(false) {}
+
+    int valid() override { return fd_ >= 0 && size_ > 0; }
+
+    int read(void* ptr, size_t elem_size, size_t nmemb) override {
+        if (!ptr || elem_size == 0 || nmemb == 0) return 0;
+        if (pos_ >= size_) { eof_ = true; return 0; }
+        const size_t total = elem_size * nmemb;
+        auto* dst = static_cast<uint8_t*>(ptr);
+        size_t done = 0;
+        while (done < total && pos_ < size_) {
+            if (pos_ >= buf_start_ && pos_ < buf_end_) {
+                const size_t avail = static_cast<size_t>(buf_end_ - pos_);
+                const size_t take = std::min(total - done, avail);
+                std::memcpy(dst + done, buf_.data() + (pos_ - buf_start_), take);
+                done += take;
+                pos_ += static_cast<INT64>(take);
+                continue;
+            }
+            if (total - done >= buf_.size()) {
+                const size_t want = std::min<size_t>(total - done, static_cast<size_t>(size_ - pos_));
+                const ssize_t got = pread_exact(dst + done, want, pos_);
+                if (got <= 0) { eof_ = true; break; }
+                done += static_cast<size_t>(got);
+                pos_ += static_cast<INT64>(got);
+                continue;
+            }
+            if (!refill(pos_)) { eof_ = true; break; }
+        }
+        if (done < total && pos_ >= size_) eof_ = true;
+        return static_cast<int>(done / elem_size);
+    }
+
+    int seek(INT64 o, int whence) override {
+        INT64 next = 0;
+        if (whence == SEEK_SET) next = o;
+        else if (whence == SEEK_CUR) next = pos_ + o;
+        else if (whence == SEEK_END) next = size_ + o;
+        else return -1;
+        if (next < 0) return -1;
+        pos_ = next;
+        eof_ = false;
+        return 0;
+    }
+
+    INT64 tell() override { return pos_; }
+    INT64 size() override { return size_; }
+
+    int get_char() override {
+        if (pos_ >= size_) { eof_ = true; return EOF; }
+        if (pos_ < buf_start_ || pos_ >= buf_end_) {
+            if (!refill(pos_)) { eof_ = true; return EOF; }
+        }
+        return buf_[static_cast<size_t>(pos_++ - buf_start_)];
+    }
+
+    char* gets(char* str, int sz) override {
+        if (!str || sz <= 0) return nullptr;
+        int i = 0;
+        while (i + 1 < sz) {
+            const int c = get_char();
+            if (c == EOF) {
+                if (i == 0) return nullptr;
+                break;
+            }
+            str[i++] = static_cast<char>(c);
+            if (c == '\n') break;
+        }
+        str[i] = '\0';
+        return str;
+    }
+
+    int scanf_one(const char* fmt, void* val) override {
+        char token[256];
+        int c = get_char();
+        while (c != EOF && (c == ' ' || c == '\t' || c == '\r' || c == '\n')) c = get_char();
+        if (c == EOF) return 0;
+        size_t len = 0;
+        while (c != EOF && c != ' ' && c != '\t' && c != '\r' && c != '\n' && len + 1 < sizeof(token)) {
+            token[len++] = static_cast<char>(c);
+            c = get_char();
+        }
+        token[len] = '\0';
+        return std::sscanf(token, fmt, val);
+    }
+
+    int eof() override { return eof_ || pos_ >= size_; }
+
+private:
+    ssize_t pread_exact(uint8_t* dst, size_t want, INT64 offset) {
+        size_t done = 0;
+        while (done < want) {
+            const ssize_t n = ::pread(fd_, dst + done, want - done, static_cast<off_t>(offset + static_cast<INT64>(done)));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            done += static_cast<size_t>(n);
+        }
+        return static_cast<ssize_t>(done);
+    }
+
+    bool refill(INT64 offset) {
+        if (offset >= size_) return false;
+        const size_t want = std::min<size_t>(buf_.size(), static_cast<size_t>(size_ - offset));
+        const ssize_t got = pread_exact(buf_.data(), want, offset);
+        if (got <= 0) return false;
+        buf_start_ = offset;
+        buf_end_ = offset + static_cast<INT64>(got);
+        return true;
+    }
+
+    int fd_;
+    INT64 size_;
+    INT64 pos_;
+    INT64 buf_start_;
+    INT64 buf_end_;
+    bool eof_;
+    std::array<uint8_t, 262144> buf_{};
+};
+
 // Bit-exact direct parallel conversion from LibRaw's processed imgdata.image to
 // oriented float32 RGB, avoiding dcraw_make_mem_image's 100-150 MB allocation
-// and two sequential single-threaded passes.
-bool convert_direct_parallel(LibRaw& raw, spk::io::DecodedRaw& out) {
+// and two sequential single-threaded passes. When max_long_edge > 0, downsamples
+// directly to preview dimensions without allocating a full-size float buffer first.
+bool convert_direct_parallel(LibRaw& raw, uint32_t max_long_edge, spk::io::DecodedRaw& out) {
     const auto& data = raw.imgdata;
     const auto& O = data.params;
     const auto& S = data.sizes;
@@ -87,10 +231,35 @@ bool convert_direct_parallel(LibRaw& raw, spk::io::DecodedRaw& out) {
     }
 
     const auto& lut = u16_to_f32_lut();
+    const auto* img = data.image;
+    const int long_edge = std::max(out_w, out_h);
+    if (max_long_edge > 0 && long_edge > int(max_long_edge)) {
+        const double scale = double(max_long_edge) / double(long_edge);
+        const int dst_w = std::max(1, int(std::lround(out_w * scale)));
+        const int dst_h = std::max(1, int(std::lround(out_h * scale)));
+        out.width = uint32_t(dst_w);
+        out.height = uint32_t(dst_h);
+        out.rgb.resize(size_t(dst_w) * size_t(dst_h) * 3u);
+        float* dst = out.rgb.data();
+#pragma omp parallel for schedule(static)
+        for (int row = 0; row < dst_h; ++row) {
+            const int sy = int((2 * int64_t(row) + 1) * out_h / (2 * int64_t(dst_h)));
+            const int64_t row_off = soff0 + int64_t(sy) * rstep_row;
+            float* row_dst = dst + size_t(row) * size_t(dst_w) * 3u;
+            for (int col = 0; col < dst_w; ++col) {
+                const int sx = int((2 * int64_t(col) + 1) * out_w / (2 * int64_t(dst_w)));
+                const uint16_t* px = img[row_off + int64_t(sx) * cstep];
+                row_dst[3 * col + 0] = lut[px[0]];
+                row_dst[3 * col + 1] = lut[px[1]];
+                row_dst[3 * col + 2] = lut[px[2]];
+            }
+        }
+        return true;
+    }
+
     out.width = uint32_t(out_w);
     out.height = uint32_t(out_h);
     out.rgb.resize(size_t(out_w) * size_t(out_h) * 3u);
-    const auto* img = data.image;
     float* dst = out.rgb.data();
 
 #pragma omp parallel for schedule(static)
@@ -116,7 +285,7 @@ bool convert_direct_parallel(LibRaw& raw, spk::io::DecodedRaw& out) {
     return true;
 }
 
-void convert_fallback(LibRaw& raw, spk::io::DecodedRaw& result) {
+void convert_fallback(LibRaw& raw, uint32_t max_long_edge, spk::io::DecodedRaw& result) {
     int status = LIBRAW_SUCCESS;
     std::unique_ptr<libraw_processed_image_t, decltype(&LibRaw::dcraw_clear_mem)> image(
         raw.dcraw_make_mem_image(&status), LibRaw::dcraw_clear_mem);
@@ -125,11 +294,37 @@ void convert_fallback(LibRaw& raw, spk::io::DecodedRaw& result) {
         image->colors != 3 || !image->width || !image->height ||
         image->data_size != size_t(image->width) * image->height * 6)
         throw std::runtime_error("RAW output: invalid 16-bit bitmap");
-    result.width = image->width;
-    result.height = image->height;
-    const size_t samples = size_t(result.width) * result.height * 3u;
     const auto* values = reinterpret_cast<const uint16_t*>(image->data);
     const auto& lut = u16_to_f32_lut();
+    const uint32_t raw_w = image->width;
+    const uint32_t raw_h = image->height;
+    const uint32_t long_edge = std::max(raw_w, raw_h);
+    if (max_long_edge > 0 && long_edge > max_long_edge) {
+        const double scale = double(max_long_edge) / double(long_edge);
+        const uint32_t dst_w = std::max(1u, uint32_t(std::lround(raw_w * scale)));
+        const uint32_t dst_h = std::max(1u, uint32_t(std::lround(raw_h * scale)));
+        result.width = dst_w;
+        result.height = dst_h;
+        result.rgb.resize(size_t(dst_w) * dst_h * 3u);
+        float* dst = result.rgb.data();
+#pragma omp parallel for schedule(static)
+        for (uint32_t row = 0; row < dst_h; ++row) {
+            const size_t sy = (2 * size_t(row) + 1) * raw_h / (2 * size_t(dst_h));
+            const uint16_t* src_row = values + sy * raw_w * 3u;
+            float* row_dst = dst + size_t(row) * dst_w * 3u;
+            for (uint32_t col = 0; col < dst_w; ++col) {
+                const size_t sx = (2 * size_t(col) + 1) * raw_w / (2 * size_t(dst_w));
+                const uint16_t* px = src_row + sx * 3u;
+                row_dst[3 * col + 0] = lut[px[0]];
+                row_dst[3 * col + 1] = lut[px[1]];
+                row_dst[3 * col + 2] = lut[px[2]];
+            }
+        }
+        return;
+    }
+    result.width = raw_w;
+    result.height = raw_h;
+    const size_t samples = size_t(result.width) * result.height * 3u;
     result.rgb.resize(samples);
     float* dst = result.rgb.data();
 #pragma omp parallel for schedule(static)
@@ -290,15 +485,27 @@ spk::io::DecodedRaw decode_opened(std::unique_ptr<ObservingLibRaw> raw, uint64_t
     result.metadata.camera_to_output = raw->matrix;
 
     auto t_conv = Clock::now();
-    if (!convert_direct_parallel(*raw, result)) {
-        convert_fallback(*raw, result);
+    if (!convert_direct_parallel(*raw, options.max_long_edge, result)) {
+        convert_fallback(*raw, options.max_long_edge, result);
     }
     raw.reset();
+    trim_worker_heap();
     result.timings.convert_ms = elapsed_ms(t_conv);
     result.timings.total_ms = elapsed_ms(total_start);
     if (daylight_fallback && warning) *warning = "未读取到拍摄白平衡，已使用日光白平衡";
-    (void)options;
     return result;
+}
+
+spk::io::DecodedRaw decode_fd_on_worker(int fd, uint64_t fsize, const DecodeOptions& options, std::string* warning) {
+    spk::io::RawDecodeThreadScope threads;
+    const auto total_start = Clock::now();
+    auto stream = std::make_unique<FdDatastream>(fd, fsize);
+    auto raw = std::make_unique<ObservingLibRaw>();
+    configure_params(raw->imgdata.params, options);
+    auto t_open = Clock::now();
+    check(raw->open_datastream(stream.get()), "open");
+    const double open_ms = elapsed_ms(t_open);
+    return decode_opened(std::move(raw), fsize, options, warning, total_start, open_ms);
 }
 
 spk::io::DecodedRaw decode_path_on_worker(const std::string& path, const DecodeOptions& options, std::string* warning) {
@@ -347,6 +554,15 @@ public:
         std::packaged_task<DecodeResult()> task([path, options] {
             DecodeResult result;
             result.raw = decode_path_on_worker(path, options, &result.warning);
+            return result;
+        });
+        return submit(std::move(task));
+    }
+
+    DecodeResult run_fd(int fd, uint64_t file_size, const DecodeOptions& options) {
+        std::packaged_task<DecodeResult()> task([fd, file_size, options] {
+            DecodeResult result;
+            result.raw = decode_fd_on_worker(fd, file_size, options, &result.warning);
             return result;
         });
         return submit(std::move(task));
@@ -408,6 +624,13 @@ spk::io::DecodedRaw decode(const std::string& path, const DecodeOptions& options
 
 spk::io::DecodedRaw decode(const std::string& path, std::string* warning) {
     return decode(path, DecodeOptions{}, warning);
+}
+
+spk::io::DecodedRaw decode_fd(int fd, uint64_t file_size, const DecodeOptions& options, std::string* warning) {
+    if (warning) warning->clear();
+    auto result = worker().run_fd(fd, file_size, options);
+    if (warning) *warning = std::move(result.warning);
+    return std::move(result.raw);
 }
 
 spk::io::DecodedRaw decode_buffer(const uint8_t* data, size_t size, const DecodeOptions& options, std::string* warning) {

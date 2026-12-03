@@ -1,6 +1,32 @@
 --- a/engine.cpp
 +++ b/engine.cpp
-@@ -1054,6 +1054,10 @@
+@@ -57,6 +57,7 @@
+ #include "latitude_fit.hpp"
+ #include "params.hpp"
+ #include "pipeline.hpp"
++#include "render_quality.hpp"
+ #include "print_lut.hpp"
+ #include "setup_cache.hpp"
+ #if !defined(__APPLE__) || defined(SPK_VULKAN_BACKEND)
+@@ -939,11 +940,12 @@
+         const size_t bytes = uploaded.elements() * sizeof(float);
+         std::string upload_error;
+         if (frame.host && frame.channels == 3) {
+-            // RFC-020 §4.7: the session's source, in a file rather than in
+-            // this process's ledger -- 1.362 GB of `phys_footprint` against
+-            // 0.137 for the same 1.22 GB plane, measured. See
+-            // `alloc_file_backed`.
+-            uploaded.buf = engine->gpu->upload_file_backed(frame.host, bytes, upload_error);
++            // RFC-020 §4.7: in one-shot transient mode, allocate source from the reusable
++            // compute pool so downstream stages immediately reuse its GPU memory without
++            // triggering Kirin's deferred vkFreeMemory/vkAllocateMemory double-counting.
++            uploaded.buf = harmony_perf::current_render_quality().transient_oneshot
++                ? engine->gpu->upload(frame.host, bytes, upload_error)
++                : engine->gpu->upload_file_backed(frame.host, bytes, upload_error);
+             session->source = uploaded;
+         } else {
+             // The host copy is the 235 ms `spk_open_device` exists to avoid
+@@ -1054,6 +1056,10 @@
          // persistent, and another copy of a 45 MP frame is 543 MB.
          state.image = full;
      } else {
@@ -11,7 +37,7 @@
          // The downscale ran in the frame arena; copy the result into a
          // persistent buffer, because a tier image outlives the render that
          // built it and every subsequent render reads it.
-@@ -1064,6 +1068,7 @@
+@@ -1064,6 +1070,7 @@
          if (!kept.buf || !gpu->copy(kept.buf.get(), 0, scaled.buf.get(), 0,
                                      scaled.bytes(), error)) return false;
          state.image = kept;
@@ -19,7 +45,35 @@
      }
      state.image_long_edge = edge;
      out = state.image;
-@@ -1156,6 +1161,14 @@
+@@ -1147,15 +1154,42 @@
+     session->pipeline->set_auto_exposure_ev(
+         camera.auto_exposure ? std::optional<double>(session->meter.evs.of(camera.auto_exposure_method))
+                              : std::nullopt);
++    if (harmony_perf::current_render_quality().transient_oneshot) {
++        // One-shot transient session will never reprint; drop `session->source` and cached
++        // tier references BEFORE `run_film_for` so `run_film` can free the sole remaining
++        // `source` handle immediately after `film_prefix` consumes it.
++        session->source = Image{};
++        for (auto& [_, ts] : session->tiers) {
++            ts.image = Image{};
++            ts.negative = Image{};
++#if !defined(__APPLE__) || defined(SPK_VULKAN_BACKEND)
++            ts.view_print = Image{};
++#endif
++            ts.has_negative = false;
++        }
++    }
+     Image negative;
+     if (!run_film_for(session, source, negative, progress, error)) return false;
++    source = Image{};
+     state.applied_ev = session->pipeline->last_auto_exposure_ev();
+     session->pipeline->overscan_frame(state.overscan_frame_w, state.overscan_frame_h);
+     if (progress) progress->auto_exposure_ev = state.applied_ev;
++    if (harmony_perf::current_render_quality().transient_oneshot) {
++        out = negative;
++        return true;
++    }
+     // The negative is what every subsequent slider drag reprints from, so it
      // has to outlive the frame arena. Copying it here is also what makes a
      // reprint grain-consistent for free: the realisation is baked in and is
      // never redrawn.
@@ -34,7 +88,7 @@
      gpu::Gpu* gpu = session->engine->gpu;
      if (!gpu->flush(error)) return false;
      Image kept;
-@@ -1170,6 +1183,7 @@
+@@ -1170,6 +1204,7 @@
      state.has_negative = true;
      out = kept;
      return true;
@@ -42,7 +96,13 @@
  }
  
  // The rgba16 result: a fresh buffer with texture-aligned rows, a texture over
-@@ -1189,7 +1203,11 @@
+@@ -1184,24 +1219,36 @@
+ // anything changing hands. So each render allocates, and the texture's own
+ // reference to the buffer is what keeps the pixels alive for exactly as long
+ // as the caller is looking at them.
+-bool materialise(spk_session* session, const Image& rgb, spk_result* out, std::string& error) {
++bool materialise(spk_session* session, Image& rgb, spk_result* out, std::string& error) {
+     gpu::Gpu* gpu = session->engine->gpu;
      const uint32_t align = gpu->texture_row_alignment_px();
      const uint32_t stride = ((rgb.w + align - 1) / align) * align;
      const size_t bytes = size_t(stride) * rgb.h * 4 * sizeof(uint16_t);
@@ -53,4 +113,53 @@
 +#endif
      if (!buffer) return false;
  
-     const uint32_t meta[3] = {uint32_t(rgb.pixels()), rgb.w, stride};
+-    const uint32_t meta[3] = {uint32_t(rgb.pixels()), rgb.w, stride};
++    const uint32_t out_w = rgb.w;
++    const uint32_t out_h = rgb.h;
++    const uint32_t meta[3] = {uint32_t(rgb.pixels()), out_w, stride};
+     bool ok = gpu->dispatch("spk_to_rgba16",
+                             {gpu::Arg::buf(rgb.buf), gpu::Arg::inline_bytes(meta, 3),
+                              gpu::Arg::buf(buffer)},
+                             rgb.pixels(), error) && gpu->flush(error);
+-    if (ok) {
+-        out->width = rgb.w;
+-        out->height = rgb.h;
++#if !defined(__APPLE__) || defined(SPK_VULKAN_BACKEND)
++    // Release the final float32 RGB plane and trim idle Vulkan pool buffers BEFORE
++    // reading back pixels so GPU pool memory is already reclaimed.
++    rgb = Image{};
++    gpu->trim_pool(0);
++#endif
++    if (ok) {
++        out->width = out_w;
++        out->height = out_h;
+         out->row_stride_px = stride;
+-        out->texture = gpu->texture(buffer.get(), rgb.w, rgb.h, stride, error);
++        out->texture = gpu->texture(buffer.get(), out_w, out_h, stride, error);
+         ok = out->texture != nullptr;
+ #if !defined(__APPLE__) || defined(SPK_VULKAN_BACKEND)
+         // The headless Vulkan result owns a separate CPU copy. The dispatch
+@@ -1268,15 +1315,21 @@
+     Image tier_source;
+     bool ok = tier_image(session, *tier, tier_source, error);
+     if (ok) session->pipeline->set_source_shape(tier_source.w, tier_source.h, session->source.w, session->source.h);
++    tier_source = Image{};
+     if (ok) ok = negative_for(session, *tier, &session->progress, negative, error);
+     // After the negative, which a film run lays out for itself: this is for
+     // the cached one, whose layout the pipeline may never have made (a
+     // print-layer rebuild) or may have replaced with another tier's.
+     if (ok) {
+-        const spk_session::TierState& state = session->tiers[tier->name];
+-        ok = session->pipeline->set_overscan_frame(state.overscan_frame_w, state.overscan_frame_h, error);
++        const auto it = session->tiers.find(tier->name);
++        const uint32_t ov_w = it != session->tiers.end() ? it->second.overscan_frame_w : 0u;
++        const uint32_t ov_h = it != session->tiers.end() ? it->second.overscan_frame_h : 0u;
++        ok = session->pipeline->set_overscan_frame(ov_w, ov_h, error);
+     }
+     if (ok) ok = run_print_for(session, negative, rgb, &session->progress, error);
++    if (harmony_perf::current_render_quality().transient_oneshot) {
++        negative = Image{};
++    }
+     if (ok) ok = materialise(session, rgb, out, error);
+     gpu->end_frame();
+ 

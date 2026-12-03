@@ -48,7 +48,7 @@ execute_process(COMMAND patch -s -o "${mobile_backend}" -i "${display_patch}" "$
 get_target_property(engine_sources spektralab_engine SOURCES)
 list(REMOVE_ITEM engine_sources src/gpu/vulkan_gpu.cpp)
 set_property(TARGET spektralab_engine PROPERTY SOURCES ${engine_sources} "${mobile_backend}")
-target_include_directories(spektralab_engine PRIVATE "${SPEKTRALAB_SOURCE_DIR}/engine/src/gpu")
+target_include_directories(spektralab_engine PRIVATE "${SPEKTRALAB_SOURCE_DIR}/engine/src/gpu" "${CMAKE_CURRENT_SOURCE_DIR}")
 
 # Apply mobile pipeline optimizations to build-tree copies of blur.cpp, engine.cpp, and pipeline.cpp.
 set(blur_src "${SPEKTRALAB_SOURCE_DIR}/engine/src/pipeline/blur.cpp")
@@ -79,7 +79,7 @@ target_include_directories(spektralab_pipeline PRIVATE
 set(harmony_shader_dir "${CMAKE_CURRENT_BINARY_DIR}/engine/resources/vulkan")
 set(harmony_shader_outputs)
 foreach(kernel spk_transpose3 spk_iir_df_acc spk_spectral_epilogue spk_grain_layers spk_sep_fir_acc
-               spk_box_down2 spk_zoom_acc spk_iir_f32_acc)
+               spk_grain_layer_one spk_grain_simple spk_lognormal_field spk_box_down2 spk_zoom_acc spk_iir_f32_acc)
     set(src_shader "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${kernel}.comp")
     set(out_spv "${CMAKE_CURRENT_BINARY_DIR}/harmony_shaders/${kernel}.spv")
     add_custom_command(OUTPUT "${out_spv}"

@@ -1,3 +1,14 @@
+export function isGalleryPermissionError(code?: number | string, message?: string): boolean {
+  if (code !== undefined) {
+    const normalized = typeof code === 'number' ? code : Number(String(code).trim());
+    if (normalized === 201 || normalized === 13900012) return true;
+  }
+  const text = (message ?? '').toLowerCase();
+  return text.includes('permission denied') ||
+    text.includes('permission verification failed') ||
+    text.includes('no permission');
+}
+
 export class ExportAttempt {
   nativeOperation: number = 0;
   cancelled: boolean = false;

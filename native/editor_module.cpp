@@ -10,6 +10,7 @@
 #include "raw_decode.hpp"
 #include "raw_display.hpp"
 #include "render_quality.hpp"
+namespace spk::view { size_t trim_idle_memory(spk_engine* engine); }
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -22,6 +23,7 @@
 #include <unordered_map>
 #include <sys/stat.h>
 #include <chrono>
+#include <malloc.h>
 #ifdef __ARM_NEON
 #include <arm_neon.h>
 #endif
@@ -31,6 +33,15 @@
 
 // Called from the editor worker with tightly packed, opaque sRGB RGBA8888 pixels.
 namespace {
+void trimNativeHeap() {
+#ifdef M_DELAYED_FREE
+    mallopt(M_DELAYED_FREE, M_DELAYED_FREE_DISABLE);
+#endif
+#ifdef M_FLUSH_THREAD_CACHE
+    mallopt(M_FLUSH_THREAD_CACHE, 0);
+#endif
+}
+
 // N-API workers share this library; serialize engine and cache access.
 std::mutex resourcesMutex;
 struct Operation {
@@ -134,6 +145,7 @@ spk_engine* acquireEngine(const std::string& path) {
         cachedEngine.reset(spk_engine_create(path.c_str(), nullptr));
         if (!cachedEngine) throw std::runtime_error(spk_last_error(nullptr));
         enginePath = path;
+        trimNativeHeap();
     }
     return cachedEngine.get();
 }
@@ -311,28 +323,46 @@ void convertRgba16ToRgba8(const spk_result& frame, uint8_t* destination,
 }
 
 napi_value finishRender(napi_env env, spk_engine* engine, spk_session* session, uint32_t w, uint32_t h,
-    const std::shared_ptr<Operation>& operation, bool useReprint = false) {
+    const std::shared_ptr<Operation>& operation, bool useReprint = false,
+    Session* releaseSessionAfterRender = nullptr) {
     checkCancelled(operation);
     if (!session) throw std::runtime_error(spk_last_error(engine));
     Output result;
     spk_status status;
+    std::unique_ptr<uint8_t, decltype(&std::free)> directRgba8(nullptr, std::free);
     {
+        harmony_perf::ScopedRgba8Readback readbackScope(w, h);
         RenderRegistration registration(operation, session);
         status = useReprint ? spk_reprint(session, "full", &result.value)
                             : spk_render(session, "full", &result.value);
+        if (readbackScope.completed()) {
+            directRgba8.reset(readbackScope.take_owned());
+            result.value.texture = nullptr;
+            result.value.rgba16 = nullptr;
+        }
+    }
+    if (releaseSessionAfterRender) {
+        releaseSessionAfterRender->reset();
     }
     checkCancelled(operation);
     if (status == SPK_ERR_CANCELLED) throw Cancelled();
     if (status != SPK_OK)
         throw std::runtime_error(spk_last_error(engine));
-    const auto& frame = result.value;
-    if (!frame.rgba16 || frame.width != w || frame.height != h || frame.row_stride_px < w)
-        throw std::runtime_error("Unexpected render dimensions");
     void* destination = nullptr;
     napi_value buffer{};
     if (napi_create_arraybuffer(env, size_t(w) * h * 4, &destination, &buffer) != napi_ok)
         throw std::runtime_error("Cannot allocate output pixels");
-    convertRgba16ToRgba8(frame, static_cast<uint8_t*>(destination), operation);
+    if (directRgba8) {
+        std::memcpy(destination, directRgba8.get(), size_t(w) * h * 4);
+        directRgba8.reset();
+    } else {
+        const auto& frame = result.value;
+        if (!frame.rgba16 || frame.width != w || frame.height != h || frame.row_stride_px < w)
+            throw std::runtime_error("Unexpected render dimensions");
+        convertRgba16ToRgba8(frame, static_cast<uint8_t*>(destination), operation);
+        spk_result_free(&result.value);
+    }
+    trimNativeHeap();
     return buffer;
 }
 
@@ -366,8 +396,10 @@ napi_value render(napi_env env, napi_callback_info info) {
                 preservePreviewCache = parsedPreserve;
             }
         }
-        harmony_perf::ScopedRenderQuality qualityScope(
-            fastMode ? harmony_perf::fast_quality() : harmony_perf::exact_quality());
+        harmony_perf::RenderQuality quality = fastMode
+            ? (preservePreviewCache ? harmony_perf::fast_oneshot_quality() : harmony_perf::fast_quality())
+            : harmony_perf::exact_quality();
+        harmony_perf::ScopedRenderQuality qualityScope(quality);
         checkCancelled(operation);
         const auto path = readText(env, args[0]);
         const auto params = readText(env, args[4]);
@@ -376,44 +408,43 @@ napi_value render(napi_env env, napi_callback_info info) {
         uint32_t w = 0, h = 0;
         if (napi_get_arraybuffer_info(env, args[1], &raw, &bytes) != napi_ok || !raw ||
             napi_get_value_uint32(env, args[2], &w) != napi_ok ||
-            napi_get_value_uint32(env, args[3], &h) != napi_ok || !w || !h ||
-            bytes % (Linear ? 12 : 4) || bytes / (Linear ? 12 : 4) != uint64_t(w) * h)
+            napi_get_value_uint32(env, args[3], &h) != napi_ok || !w || !h)
             throw std::runtime_error("Invalid RGBA image");
+        const uint64_t expectedPixels = uint64_t(w) * h;
+        const bool isRgb16U = Linear && bytes == expectedPixels * 6u;
+        const bool validBytes = Linear
+            ? (bytes == expectedPixels * 12u || isRgb16U)
+            : (bytes == expectedPixels * 4u);
+        if (!validBytes) throw std::runtime_error("Invalid RGBA image");
         auto engine = acquireEngine(path);
 
         const bool isPreview = uint64_t(w) * h <= previewSessionMaxPixels;
         if (isPreview && preservePreviewCache) {
-            // Background pre-render: use a transient session so the active photo's previewCache stays hot.
+            // Background pre-render: release any active previewCache session first so
+            // two Vulkan sessions never overlap in GPU memory, and when this transient
+            // session ends spk_session_release trims the compute pool back to zero.
+            previewCache.reset();
             Session session(nullptr, spk_session_release);
             if constexpr (Linear) {
                 checkCancelled(operation);
-                const spk_image input{static_cast<float*>(raw), w, h, 3};
-                session.reset(spk_open(engine, &input, params.c_str(), nullptr));
+                if (isRgb16U) {
+                    harmony_perf::ScopedRgb16UUpload rgb16Scope(static_cast<const uint16_t*>(raw), size_t(expectedPixels) * 3u);
+                    const spk_image input{static_cast<const float*>(raw), w, h, 3};
+                    session.reset(spk_open(engine, &input, params.c_str(), nullptr));
+                } else {
+                    const spk_image input{static_cast<float*>(raw), w, h, 3};
+                    session.reset(spk_open(engine, &input, params.c_str(), nullptr));
+                }
             } else {
                 const auto* pixels = static_cast<const uint8_t*>(raw);
                 const size_t npx = bytes / 4;
-                std::vector<float> rgb(npx * 3);
-                const auto& lut = u8_to_f32_lut();
-                float* dst = rgb.data();
-                std::atomic<bool> wasCancelled{false};
-#pragma omp parallel for schedule(static) if(npx >= 262144u)
-                for (size_t i = 0; i < npx; ++i) {
-                    if ((i & 65535u) == 0u && operation && operation->cancelled.load(std::memory_order_relaxed)) {
-                        wasCancelled.store(true, std::memory_order_relaxed);
-                        continue;
-                    }
-                    if (wasCancelled.load(std::memory_order_relaxed)) continue;
-                    dst[i * 3 + 0] = lut[pixels[i * 4 + 0]];
-                    dst[i * 3 + 1] = lut[pixels[i * 4 + 1]];
-                    dst[i * 3 + 2] = lut[pixels[i * 4 + 2]];
-                }
-                if (wasCancelled.load()) throw Cancelled();
                 checkCancelled(operation);
-                const spk_image input{rgb.data(), w, h, 3};
+                harmony_perf::ScopedRgba8Upload rgba8Scope(pixels, npx);
+                const spk_image input{reinterpret_cast<const float*>(pixels), w, h, 3};
                 session.reset(spk_open(engine, &input, params.c_str(), nullptr));
             }
             if (!session) throw std::runtime_error(spk_last_error(engine));
-            return finishRender(env, engine, session.get(), w, h, operation, /*useReprint=*/false);
+            return finishRender(env, engine, session.get(), w, h, operation, /*useReprint=*/false, &session);
         }
 
         if (isPreview) {
@@ -433,22 +464,20 @@ napi_value render(napi_env env, napi_callback_info info) {
             previewCache.reset();
             Session session(nullptr, spk_session_release);
             if constexpr (Linear) {
-                const spk_image input{static_cast<float*>(raw), w, h, 3};
-                session.reset(spk_open(engine, &input, params.c_str(), nullptr));
+                if (isRgb16U) {
+                    harmony_perf::ScopedRgb16UUpload rgb16Scope(static_cast<const uint16_t*>(raw), size_t(expectedPixels) * 3u);
+                    const spk_image input{static_cast<const float*>(raw), w, h, 3};
+                    session.reset(spk_open(engine, &input, params.c_str(), nullptr));
+                } else {
+                    const spk_image input{static_cast<float*>(raw), w, h, 3};
+                    session.reset(spk_open(engine, &input, params.c_str(), nullptr));
+                }
             } else {
                 const auto* pixels = static_cast<const uint8_t*>(raw);
                 const size_t npx = bytes / 4;
-                std::vector<float> rgb(npx * 3);
-                const auto& lut = u8_to_f32_lut();
-                float* dst = rgb.data();
-#pragma omp parallel for schedule(static) if(npx >= 262144u)
-                for (size_t i = 0; i < npx; ++i) {
-                    dst[i * 3 + 0] = lut[pixels[i * 4 + 0]];
-                    dst[i * 3 + 1] = lut[pixels[i * 4 + 1]];
-                    dst[i * 3 + 2] = lut[pixels[i * 4 + 2]];
-                }
                 checkCancelled(operation);
-                const spk_image input{rgb.data(), w, h, 3};
+                harmony_perf::ScopedRgba8Upload rgba8Scope(pixels, npx);
+                const spk_image input{reinterpret_cast<const float*>(pixels), w, h, 3};
                 session.reset(spk_open(engine, &input, params.c_str(), nullptr));
             }
             if (!session) throw std::runtime_error(spk_last_error(engine));
@@ -470,28 +499,20 @@ napi_value render(napi_env env, napi_callback_info info) {
         const std::string exportParams = applyStripedPolicy(params, w, h);
         Session session(nullptr, spk_session_release);
         if constexpr (Linear) {
-            const spk_image input{static_cast<float*>(raw), w, h, 3};
-            session.reset(spk_open(engine, &input, exportParams.c_str(), nullptr));
+            if (isRgb16U) {
+                harmony_perf::ScopedRgb16UUpload rgb16Scope(static_cast<const uint16_t*>(raw), size_t(expectedPixels) * 3u);
+                const spk_image input{static_cast<const float*>(raw), w, h, 3};
+                session.reset(spk_open(engine, &input, exportParams.c_str(), nullptr));
+            } else {
+                const spk_image input{static_cast<float*>(raw), w, h, 3};
+                session.reset(spk_open(engine, &input, exportParams.c_str(), nullptr));
+            }
         } else {
             const auto* pixels = static_cast<const uint8_t*>(raw);
             const size_t npx = bytes / 4;
-            std::vector<float> rgb(npx * 3);
-            const auto& lut = u8_to_f32_lut();
-            float* dst = rgb.data();
-            std::atomic<bool> wasCancelled{false};
-#pragma omp parallel for schedule(static) if(npx >= 262144u)
-            for (size_t i = 0; i < npx; ++i) {
-                if ((i & 65535u) == 0u && operation && operation->cancelled.load(std::memory_order_relaxed)) {
-                    wasCancelled.store(true, std::memory_order_relaxed);
-                    continue;
-                }
-                if (wasCancelled.load(std::memory_order_relaxed)) continue;
-                dst[i * 3 + 0] = lut[pixels[i * 4 + 0]];
-                dst[i * 3 + 1] = lut[pixels[i * 4 + 1]];
-                dst[i * 3 + 2] = lut[pixels[i * 4 + 2]];
-            }
-            if (wasCancelled.load()) throw Cancelled();
-            const spk_image input{rgb.data(), w, h, 3};
+            checkCancelled(operation);
+            harmony_perf::ScopedRgba8Upload rgba8Scope(pixels, npx);
+            const spk_image input{reinterpret_cast<const float*>(pixels), w, h, 3};
             session.reset(spk_open(engine, &input, exportParams.c_str(), nullptr));
         }
         return finishRender(env, engine, session.get(), w, h, operation, /*useReprint=*/false);
@@ -525,7 +546,8 @@ std::vector<uint8_t> readFdToMemory(int source, size_t expectedSize, const std::
 }
 
 std::shared_ptr<spk::io::DecodedRaw> readRaw(int fd, const std::string& /*cacheDir*/,
-    const std::shared_ptr<Operation>& operation, bool halfSize, int userQual, std::string* warning = nullptr) {
+    const std::shared_ptr<Operation>& operation, bool halfSize, int userQual,
+    std::string* warning = nullptr, bool cacheResult = true, uint32_t maxLongEdge = 0) {
     for (;;) {
         checkCancelled(operation);
         struct stat identity{};
@@ -538,7 +560,7 @@ std::shared_ptr<spk::io::DecodedRaw> readRaw(int fd, const std::string& /*cacheD
 
         {
             std::lock_guard<std::mutex> lock(rawCacheMutex);
-            if (cachedRaw && sameSource(identity, rawIdentity)) {
+            if (maxLongEdge == 0 && cachedRaw && sameSource(identity, rawIdentity)) {
                 // Reuse cached full-res decode if it matches requested quality, or reuse any cached
                 // decode when only a half-size preview is requested.
                 const bool exactMatch = (cachedRawHalfSize == halfSize && cachedRawUserQual == userQual);
@@ -548,10 +570,10 @@ std::shared_ptr<spk::io::DecodedRaw> readRaw(int fd, const std::string& /*cacheD
                     return cachedRaw;
                 }
             }
-            if (inFlightRaw && sameSource(identity, inFlightRaw->identity) &&
+            if (maxLongEdge == 0 && inFlightRaw && sameSource(identity, inFlightRaw->identity) &&
                 inFlightRaw->halfSize == halfSize && inFlightRaw->userQual == userQual) {
                 waitFuture = inFlightRaw->future;
-            } else {
+            } else if (maxLongEdge == 0) {
                 startEpoch = rawCacheEpoch;
                 ownPromise = std::make_shared<std::promise<RawDecodeOutcome>>();
                 ownFlight = std::make_shared<InFlightRaw>();
@@ -580,23 +602,44 @@ std::shared_ptr<spk::io::DecodedRaw> readRaw(int fd, const std::string& /*cacheD
 
         RawDecodeOutcome outcome;
         try {
-            // Read RAW directly into memory and pass to LibRaw::open_buffer() (avoids flash temp copy).
-            auto fileBytes = readFdToMemory(fd, identity.st_size > 0 ? size_t(identity.st_size) : 0, operation);
-            checkCancelled(operation);
             std::string decodedWarning;
             harmony_raw::DecodeOptions options;
             options.user_qual = userQual;
             options.half_size = halfSize;
-            auto raw = std::make_shared<spk::io::DecodedRaw>(
-                harmony_raw::decode_buffer(fileBytes.data(), fileBytes.size(), options, &decodedWarning));
-            std::vector<uint8_t>().swap(fileBytes);
+            options.max_long_edge = maxLongEdge;
+            std::shared_ptr<spk::io::DecodedRaw> raw;
+            // Stream directly from the open fd via pread() (256 KB window) so 30-50 MB RAW files
+            // never duplicate into a full-file heap buffer even on sandboxed media fds.
+            bool decoded = false;
+            if (identity.st_size > 0) {
+                try {
+                    checkCancelled(operation);
+                    raw = std::make_shared<spk::io::DecodedRaw>(
+                        harmony_raw::decode_fd(fd, static_cast<uint64_t>(identity.st_size), options, &decodedWarning));
+                    decoded = true;
+                } catch (const Cancelled&) {
+                    throw;
+                } catch (...) {
+                    decoded = false;
+                }
+            }
+            if (!decoded) {
+                auto fileBytes = readFdToMemory(fd, identity.st_size > 0 ? size_t(identity.st_size) : 0, operation);
+                checkCancelled(operation);
+                decodedWarning.clear();
+                raw = std::make_shared<spk::io::DecodedRaw>(
+                    harmony_raw::decode_buffer(fileBytes.data(), fileBytes.size(), options, &decodedWarning));
+                std::vector<uint8_t>().swap(fileBytes);
+                trimNativeHeap();
+            }
             struct stat after{};
             if (fstat(fd, &after) != 0 || !sameSource(identity, after))
                 throw std::runtime_error("RAW source changed while decoding");
-            {
+            if (ownFlight) {
                 std::lock_guard<std::mutex> lock(rawCacheMutex);
                 if (inFlightRaw == ownFlight) inFlightRaw.reset();
-                if (rawCacheEpoch == startEpoch && raw->rgb.size() <= rawCacheLimit / sizeof(float)) {
+                if (cacheResult && maxLongEdge == 0 && rawCacheEpoch == startEpoch &&
+                    raw->rgb.size() <= rawCacheLimit / sizeof(float)) {
                     const bool preserveFull = cachedRaw && sameSource(identity, rawIdentity) &&
                                               !cachedRawHalfSize && halfSize;
                     if (!preserveFull) {
@@ -610,25 +653,25 @@ std::shared_ptr<spk::io::DecodedRaw> readRaw(int fd, const std::string& /*cacheD
             }
             outcome.raw = raw;
             outcome.warning = std::move(decodedWarning);
-            ownPromise->set_value(outcome);
+            if (ownPromise) ownPromise->set_value(outcome);
             checkCancelled(operation);
             if (warning) *warning = outcome.warning;
             return outcome.raw;
         } catch (const Cancelled&) {
-            {
+            if (ownFlight) {
                 std::lock_guard<std::mutex> lock(rawCacheMutex);
                 if (inFlightRaw == ownFlight) inFlightRaw.reset();
             }
             outcome.cancelled = true;
-            ownPromise->set_value(outcome);
+            if (ownPromise) ownPromise->set_value(outcome);
             throw;
         } catch (const std::exception& err) {
-            {
+            if (ownFlight) {
                 std::lock_guard<std::mutex> lock(rawCacheMutex);
                 if (inFlightRaw == ownFlight) inFlightRaw.reset();
             }
             outcome.error = err.what();
-            ownPromise->set_value(outcome);
+            if (ownPromise) ownPromise->set_value(outcome);
             throw;
         }
     }
@@ -729,19 +772,35 @@ napi_value renderRaw(napi_env env, napi_callback_info info) {
 // The caller holds the picker file descriptor open until decoding returns.
 napi_value decodeRaw(napi_env env, napi_callback_info info) {
     try {
-        napi_value args[3]{};
-        size_t count = 3;
+        napi_value args[5]{};
+        size_t count = 5;
         int fd = -1;
         if (napi_get_cb_info(env, info, &count, args, nullptr, nullptr) != napi_ok ||
             count < 2 || napi_get_value_int32(env, args[0], &fd) != napi_ok || fd < 0)
             throw std::runtime_error("Expected RAW file descriptor");
-        const auto operation = count == 3 ? operationFor(env, args[2]) : nullptr;
+        const auto operation = count >= 3 ? operationFor(env, args[2]) : nullptr;
+        bool needDisplay = true;
+        if (count >= 4) {
+            bool parsedNeedDisplay = true;
+            if (napi_get_value_bool(env, args[3], &parsedNeedDisplay) == napi_ok) {
+                needDisplay = parsedNeedDisplay;
+            }
+        }
+        bool needLinear = true;
+        if (count >= 5) {
+            bool parsedNeedLinear = true;
+            if (napi_get_value_bool(env, args[4], &parsedNeedLinear) == napi_ok) {
+                needLinear = parsedNeedLinear;
+            }
+        }
         std::string warning;
         const auto decodeStarted = std::chrono::steady_clock::now();
-        // Fast half-size decode for preview import (full-res is pre-decoded in background / lazily on export).
-        auto raw = readRaw(fd, readText(env, args[1]), operation, /*halfSize=*/true, /*userQual=*/3, &warning);
+        // Fast half-size + direct 1600px preview decode (full-res is decoded lazily on export).
+        // Do not retain half-size preview buffers in global cachedRaw.
+        auto raw = readRaw(fd, readText(env, args[1]), operation, /*halfSize=*/true, /*userQual=*/3,
+                           &warning, /*cacheResult=*/false, static_cast<uint32_t>(kPreviewLongEdge));
         const auto displayStarted = std::chrono::steady_clock::now();
-        const double displayGain = harmony_raw::display_gain(raw->rgb);
+        const double displayGain = needDisplay ? harmony_raw::display_gain(raw->rgb) : 1.0;
         std::string rawInfo = raw->metadata.libraw_version + " | " +
             raw->metadata.make + " " + raw->metadata.model + " | " + raw->metadata.decoder_name +
             " | " + std::to_string(raw->width) + "x" + std::to_string(raw->height) +
@@ -752,36 +811,82 @@ napi_value decodeRaw(napi_env env, napi_callback_info info) {
         napi_value buffer{}, display{}, result{}, w{}, h{}, infoText{}, warningText{};
         void* destination{};
         void* displayDestination{};
-        if (napi_create_arraybuffer(env, width * height * 3 * sizeof(float), &destination, &buffer) != napi_ok)
-            throw std::runtime_error("Cannot allocate RAW preview");
-        if (napi_create_arraybuffer(env, width * height * 4, &displayDestination, &display) != napi_ok)
-            throw std::runtime_error("Cannot allocate RAW display");
-        auto* outBase = static_cast<float*>(destination);
+        if (needLinear) {
+            // Store linear 16-bit LibRaw preview samples bit-exact as RGB16U (half the RAM of float32).
+            if (napi_create_arraybuffer(env, size_t(width) * size_t(height) * 3 * sizeof(uint16_t), &destination, &buffer) != napi_ok)
+                throw std::runtime_error("Cannot allocate RAW preview");
+        }
+        if (needDisplay) {
+            if (napi_create_arraybuffer(env, size_t(width) * size_t(height) * 4, &displayDestination, &display) != napi_ok)
+                throw std::runtime_error("Cannot allocate RAW display");
+        }
+        auto* outBase = static_cast<uint16_t*>(destination);
         auto* rgbaBase = static_cast<uint8_t*>(displayDestination);
         const float* srcBase = raw->rgb.data();
         const size_t rawW = raw->width;
         const size_t rawH = raw->height;
         std::atomic<bool> wasCancelled{false};
+        auto packU16 = [](float v) -> uint16_t {
+            const float clamped = v <= 0.0f ? 0.0f : (v >= 1.0f ? 1.0f : v);
+            return static_cast<uint16_t>(clamped * 65535.0f + 0.5f);
+        };
+        if (rawW == size_t(width) && rawH == size_t(height)) {
+            if (needLinear || needDisplay) {
 #pragma omp parallel for schedule(static)
-        for (long y = 0; y < height; ++y) {
-            if ((y & 31L) == 0 && operation && operation->cancelled.load(std::memory_order_relaxed)) {
-                wasCancelled.store(true, std::memory_order_relaxed);
-                continue;
+                for (long y = 0; y < height; ++y) {
+                    if ((y & 31L) == 0 && operation && operation->cancelled.load(std::memory_order_relaxed)) {
+                        wasCancelled.store(true, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (wasCancelled.load(std::memory_order_relaxed)) continue;
+                    const float* srcRow = srcBase + size_t(y) * size_t(width) * 3;
+                    uint16_t* out = needLinear ? (outBase + size_t(y) * size_t(width) * 3) : nullptr;
+                    uint8_t* rgba = needDisplay ? (rgbaBase + size_t(y) * size_t(width) * 4) : nullptr;
+                    for (long x = 0; x < width; ++x) {
+                        const float* px = srcRow + size_t(x) * 3;
+                        if (out) {
+                            out[0] = packU16(px[0]);
+                            out[1] = packU16(px[1]);
+                            out[2] = packU16(px[2]);
+                            out += 3;
+                        }
+                        if (rgba) {
+                            harmony_raw::display_pixel(px, rgba, displayGain);
+                            rgba += 4;
+                        }
+                    }
+                }
             }
-            if (wasCancelled.load(std::memory_order_relaxed)) continue;
-            const size_t sy = (2 * size_t(y) + 1) * rawH / (2 * size_t(height));
-            const float* srcRow = srcBase + sy * rawW * 3;
-            float* out = outBase + size_t(y) * size_t(width) * 3;
-            uint8_t* rgba = rgbaBase + size_t(y) * size_t(width) * 4;
-            for (long x = 0; x < width; ++x) {
-                const size_t sx = (2 * size_t(x) + 1) * rawW / (2 * size_t(width));
-                const float* px = srcRow + sx * 3;
-                out[0] = px[0]; out[1] = px[1]; out[2] = px[2];
-                harmony_raw::display_pixel(out, rgba, displayGain);
-                out += 3;
-                rgba += 4;
+        } else {
+#pragma omp parallel for schedule(static)
+            for (long y = 0; y < height; ++y) {
+                if ((y & 31L) == 0 && operation && operation->cancelled.load(std::memory_order_relaxed)) {
+                    wasCancelled.store(true, std::memory_order_relaxed);
+                    continue;
+                }
+                if (wasCancelled.load(std::memory_order_relaxed)) continue;
+                const size_t sy = (2 * size_t(y) + 1) * rawH / (2 * size_t(height));
+                const float* srcRow = srcBase + sy * rawW * 3;
+                uint16_t* out = needLinear ? (outBase + size_t(y) * size_t(width) * 3) : nullptr;
+                uint8_t* rgba = needDisplay ? (rgbaBase + size_t(y) * size_t(width) * 4) : nullptr;
+                for (long x = 0; x < width; ++x) {
+                    const size_t sx = (2 * size_t(x) + 1) * rawW / (2 * size_t(width));
+                    const float* px = srcRow + sx * 3;
+                    if (out) {
+                        out[0] = packU16(px[0]);
+                        out[1] = packU16(px[1]);
+                        out[2] = packU16(px[2]);
+                        out += 3;
+                    }
+                    if (rgba) {
+                        harmony_raw::display_pixel(px, rgba, displayGain);
+                        rgba += 4;
+                    }
+                }
             }
         }
+        raw.reset();
+        trimNativeHeap();
         if (wasCancelled.load()) throw Cancelled();
         rawInfo += " | display_ev=" + std::to_string(std::log2(displayGain)) +
             " | decode_ms=" + std::to_string(std::chrono::duration<double, std::milli>(displayStarted - decodeStarted).count()) +
@@ -793,8 +898,8 @@ napi_value decodeRaw(napi_env env, napi_callback_info info) {
             napi_set_named_property(env, result, "rawInfo", infoText) != napi_ok ||
             napi_create_string_utf8(env, warning.c_str(), warning.size(), &warningText) != napi_ok ||
             napi_set_named_property(env, result, "warning", warningText) != napi_ok ||
-            napi_set_named_property(env, result, "pixels", buffer) != napi_ok ||
-            napi_set_named_property(env, result, "displayPixels", display) != napi_ok ||
+            (needLinear && napi_set_named_property(env, result, "pixels", buffer) != napi_ok) ||
+            (needDisplay && napi_set_named_property(env, result, "displayPixels", display) != napi_ok) ||
             napi_set_named_property(env, result, "width", w) != napi_ok ||
             napi_set_named_property(env, result, "height", h) != napi_ok)
             throw std::runtime_error("Cannot return RAW preview");
@@ -829,8 +934,14 @@ napi_value clearResources(napi_env env, napi_callback_info info) {
     {
         std::lock_guard<std::mutex> lock(resourcesMutex);
         previewCache.reset();
-        if (releaseEngine) { cachedEngine.reset(); enginePath.clear(); }
+        if (releaseEngine) {
+            cachedEngine.reset();
+            enginePath.clear();
+        } else if (cachedEngine) {
+            spk::view::trim_idle_memory(cachedEngine.get());
+        }
     }
+    trimNativeHeap();
     napi_value result{};
     napi_get_undefined(env, &result);
     return result;
@@ -889,4 +1000,7 @@ napi_value init(napi_env env, napi_value exports) {
 }
 napi_module module{1, 0, nullptr, init, "spektralab", nullptr, {}};
 }
-extern "C" __attribute__((constructor)) void registerSpektraLab() { napi_module_register(&module); }
+extern "C" __attribute__((constructor)) void registerSpektraLab() {
+    trimNativeHeap();
+    napi_module_register(&module);
+}

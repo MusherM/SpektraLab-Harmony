@@ -81,7 +81,7 @@ void main() {
             float lp3 = use_shared ? s_lp[4u * col + 3u] : lp[4u * col + 3u];
             uint st = use_shared ? s_streams[col] : streams[col];
             d += lp0;
-            Rng rng = rng_init(i, st, seed);
+            Rng rng = rng_init(i + meta[4], st, seed);
             acc += layer_draw(rng, d, lp1, lp2, lp3);
         }
         dst[3u * i + ch] = acc;

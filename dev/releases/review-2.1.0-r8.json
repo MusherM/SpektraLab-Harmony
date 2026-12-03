@@ -1,0 +1,27 @@
+{
+  "version": "2.1.0",
+  "version_code": 16,
+  "previous_version": "2.0.0",
+  "source": "ee1ab0148cd0ca198b6a0cf8b5f6e6f5e153ae49",
+  "checked_at_beijing": "2026-12-03 09:26",
+  "reviewed_commit": "b465be34cc90d81e6407540d7ac1a793f76c9ccb",
+  "review_findings": [
+    4778589362,
+    4778589367
+  ],
+  "validation": {
+    "rules_passed": 16,
+    "tone_hydration_race": "passed",
+    "window_metrics_simulated_resize": "passed",
+    "raw_orientation": "5 passed",
+    "device": "offline"
+  },
+  "digests": {
+    "release 未签名 HAP": "dca6c5eb53255989b1110ab5b9bee91d954ffc81e0cff47f371a13ce68ff5351",
+    "发行签名 APP": "9d3a13308f1464e410eb1635f92212861dba5e49b937812497a707d61d39d34d",
+    "中文更新日志": "e07ad05a8af89620a3f172d08972da2c7764751e219d83a4db262a57c24d98c2",
+    "RAW 方向验收记录": "9eafe0d5ac81ee31689e392b3a53312e4fb1f66d11fac40104b0aefd578d6064",
+    "完整材料清单": "a3da1aa897f900f5dcc4ff2eb2a74dd87c9f6807dc20ac20bdfc11f6daef126a",
+    "边框资源清单": "80d498bef7d7d9edad1bd4eadb7d780bcd2b9f4bb38aaf5b62b512d8eafe11d7"
+  }
+}

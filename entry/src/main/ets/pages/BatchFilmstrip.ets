@@ -95,6 +95,7 @@ export struct BatchFilmstrip {
   onOpenSyncSheet: (sourceIndex: number) => void = () => {};
   onResetItem: (index: number) => void = () => {};
   onRemoveItem: (index: number) => void = () => {};
+  onVisibleRangeChange: (start: number, end: number) => void = () => {};
   private readonly scroller: Scroller = new Scroller();
 
   private onActiveChanged(): void {
@@ -164,6 +165,13 @@ export struct BatchFilmstrip {
         }
       }.listDirection(Axis.Horizontal).layoutWeight(1).height(42).scrollBar(BarState.Off)
         .alignListItem(ListItemAlign.Center)
+        .onScrollIndex((start: number, end: number) => {
+          const maxIdx = this.items.length - 1;
+          if (maxIdx < 0) return;
+          const clampedStart = Math.max(0, Math.min(start, maxIdx));
+          const clampedEnd = Math.max(clampedStart, Math.min(end, maxIdx));
+          this.onVisibleRangeChange(clampedStart, clampedEnd);
+        })
     }.width('100%').height(54).padding({ left: 8, right: 8 })
       .borderRadius(EDITOR_CORNER_RADIUS)
       .backgroundColor(this.syncAll ? '#221F1B' : '#1E1D1E')

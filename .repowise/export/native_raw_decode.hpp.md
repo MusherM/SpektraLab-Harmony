@@ -4,9 +4,9 @@
 
 ## 概览
 
-`raw_decode.hpp` 定义了 `DecodeOptions`, `decode`, `decode` 和 其余 3 项。 该文件 被 `native/editor_module.cpp`, `native/raw_decode.cpp` 和 `scripts/test-raw-worker.cpp` 导入。
+`raw_decode.hpp` 定义了 `DecodeOptions`, `decode`, `decode` 和 其余 4 项。 该文件 被 `native/editor_module.cpp`, `native/raw_decode.cpp` 和 `scripts/test-raw-worker.cpp` 导入。
 
-该文件 导入了 `native/raw_decode.cpp`。 该文件 属于 Application 层，并被其他层导入。
+该文件 导入了 `native/raw_decode.cpp`。 该文件 属于 版本发布资料 层，并被其他层导入。
 
 ## 公共 API
 
@@ -14,6 +14,7 @@
 - `harmony_raw`
 - `decode(const std::string& path, std::string* warning = nullptr)`
 - `decode(const std::string& path, const DecodeOptions& options, std::string* warning = nullptr)`
+- `decode_fd(int fd, uint64_t file_size, const DecodeOptions& options, std::string* warning = nullptr)`
 - `decode_buffer(const uint8_t* data, size_t size, std::string* warning = nullptr)`
 - `decode_buffer(const uint8_t* data, size_t size, const DecodeOptions& options, std::string* warning = nullptr)`
 

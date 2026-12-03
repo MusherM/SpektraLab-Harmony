@@ -29,8 +29,14 @@ struct Settings {
   private readonly versionName: string =
     bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT).versionName;
   private versionTaps: VersionTapSequence = new VersionTapSequence();
+  private creditsOpening: boolean = false;
 
-  onPageHide(): void { this.versionTaps.reset(); }
+  onPageShow(): void { this.creditsOpening = false; }
+
+  onPageHide(): void {
+    this.versionTaps.reset();
+    this.creditsOpening = false;
+  }
 
   aboutToAppear(): void {
     const packer = image.createImagePacker();
@@ -131,7 +137,13 @@ struct Settings {
           Text('关于 SpektraLab').fontSize(18).fontWeight(FontWeight.Medium).fontColor('#F1EDE7')
           Text('版本 ' + this.versionName).fontSize(16).fontColor('#ECEAE5')
             .padding({top: 10, bottom: 10}).onClick(() => {
-              if (this.versionTaps.tap(Date.now())) this.getUIContext().getRouter().pushUrl({url: 'pages/Credits'});
+              if (this.creditsOpening) return;
+              if (this.versionTaps.tap(Date.now())) {
+                this.creditsOpening = true;
+                this.getUIContext().getRouter().pushUrl({url: 'pages/Credits'}).catch(() => {
+                  this.creditsOpening = false;
+                });
+              }
             })
           AppUpdates({controls: true})
           Divider().color('#454446').margin({top: 8, bottom: 8})

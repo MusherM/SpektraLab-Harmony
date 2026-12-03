@@ -18,8 +18,8 @@ function renderCacheKey(film: string, paper: string, values: number[]) -> string
 
 - `computeExpectedCacheKeys` 位于 `entry/src/main/ets/common/BatchCacheRules.ets`
 - `buildCurrentStageEntry` 位于 `entry/src/main/ets/pages/Index.ets`
+- `ensureActiveStageHydrated` 位于 `entry/src/main/ets/pages/Index.ets`
 - `loadActiveBatchItem` 位于 `entry/src/main/ets/pages/Index.ets`
 - `process` 位于 `entry/src/main/ets/pages/Index.ets`
-- `restoreCachedBatchItem` 位于 `entry/src/main/ets/pages/Index.ets`
 - `startPrecomputeFilmRender` 位于 `entry/src/main/ets/pages/Index.ets`
 - 模块顶层代码 位于 `scripts/test-batch-rules.mjs`

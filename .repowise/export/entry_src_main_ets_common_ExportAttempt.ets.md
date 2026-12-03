@@ -4,12 +4,13 @@
 
 ## 概览
 
-`ExportAttempt.ets` 定义了 `ExportAttempt`。 该文件 被 `entry/src/main/ets/pages/Index.ets` 和 `scripts/test-export-interruption.mjs` 导入。
+`ExportAttempt.ets` 定义了 `ExportAttempt` 和 `isGalleryPermissionError`。 该文件 被 `entry/src/main/ets/pages/Index.ets` 和 `scripts/test-export-interruption.mjs` 导入。
 
 该文件 属于 Utility 层，并被其他层导入。
 
 ## 公共 API
 
+- `function isGalleryPermissionError(code?: number | string, message?: string) -> boolean`
 - `class ExportAttempt`
   - `requestConfirmation() -> boolean`
   - `resolveConfirmation(cancel: boolean) -> void`

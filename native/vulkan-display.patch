@@ -1,6 +1,17 @@
 --- a/vulkan_gpu.cpp
 +++ b/vulkan_gpu.cpp
-@@ -68,6 +68,10 @@
+@@ -15,8 +15,10 @@
+ #include "file_path.hpp"
+ 
+ #include "volk.h"
++#include "render_quality.hpp"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cmath>
+ #include <cstdint>
+@@ -68,6 +70,10 @@
      {"spk_lut2d_cubic", 5, kWorkgroup},
      {"spk_sep_fir_acc", 6, kWorkgroup},
      {"spk_iir_df_acc", 7, kWorkgroup},
@@ -11,7 +22,7 @@
      {"spk_lincomb3", 6, kWorkgroup},
      {"spk_log10_guarded", 4, kWorkgroup},
      {"spk_curves", 6, kWorkgroup},
-@@ -130,6 +134,9 @@
+@@ -130,6 +136,9 @@
      ~VulkanGpu() override {
          if (device_) {
              vkDeviceWaitIdle(device_);
@@ -21,7 +32,7 @@
              destroy_buffer(&upload_staging_);
              destroy_buffer(&read_staging_);
              for (Buffer* b : buffers_) { destroy_buffer(b); delete b; }
-@@ -175,7 +182,9 @@
+@@ -175,7 +184,9 @@
          VkApplicationInfo app{};
          app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
          app.pApplicationName = "SpektraLab headless";
@@ -32,7 +43,7 @@
          VkInstanceCreateInfo create{};
          create.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
          create.pApplicationInfo = &app;
-@@ -252,6 +261,8 @@
+@@ -252,6 +263,8 @@
              }
          }
          if (!physical_) { error = "no Vulkan compute queue"; return false; }
@@ -41,7 +52,7 @@
          storage_range_limit_ = properties_.limits.maxStorageBufferRange;
          if (properties_.limits.maxComputeWorkGroupInvocations < kWorkgroup ||
              properties_.limits.maxComputeWorkGroupSize[0] < kWorkgroup ||
-@@ -297,6 +308,40 @@
+@@ -297,6 +310,40 @@
          pool_create.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
          result = vkCreateCommandPool(device_, &pool_create, nullptr, &command_pool_);
          if (result != VK_SUCCESS) { error = vk_error("vkCreateCommandPool", result); return false; }
@@ -82,7 +93,7 @@
          return true;
      }
  
-@@ -454,9 +499,26 @@
+@@ -454,9 +501,31 @@
  
      void begin_frame() override {
          std::lock_guard<std::mutex> lock(buffers_mutex_);
@@ -92,13 +103,18 @@
 -    void end_frame() override {}
 +    void end_frame() override {
 +        std::string ignored;
-+        flush(ignored);
++        {
++            std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
++            flush_locked(ignored);
++            destroy_buffer(&upload_staging_);
++            destroy_buffer(&read_staging_);
++        }
 +        std::lock_guard<std::mutex> lock(buffers_mutex_);
 +        in_frame_ = false;
-+        // Release large idle scratch buffers at frame end so idle footprint stays low.
++        // Release idle scratch buffers at frame end so idle and between-photo footprint stays low.
 +        for (auto it = buffers_.begin(); it != buffers_.end();) {
 +            Buffer* b = *it;
-+            if (!b->persistent && b->refs == 0 && b->bytes >= 16u * 1024 * 1024) {
++            if (!b->persistent && b->refs == 0 && b->bytes >= kIdleTrimMinBytes) {
 +                destroy_buffer(b);
 +                delete b;
 +                it = buffers_.erase(it);
@@ -110,7 +126,7 @@
  
      BufferRef alloc(size_t bytes, std::string& error) override { return allocate(bytes, false, error); }
      BufferRef alloc_zeroed(size_t bytes, std::string& error) override {
-@@ -465,11 +527,16 @@
+@@ -465,11 +534,16 @@
          if (!out) return {};
          std::lock_guard<std::mutex> lock(dispatch_mutex_);
          const auto start = diagnostic_start();
@@ -132,16 +148,16 @@
          transfer_timing("fill", bytes, start);
          return out;
      }
-@@ -522,7 +589,7 @@
+@@ -522,7 +596,7 @@
          if (!b) return;
          std::lock_guard<std::mutex> lock(buffers_mutex_);
          if (b->refs <= 0) { ++audit_.over_releases; return; }
 -        if (--b->refs == 0 && b->persistent) {
-+        if (--b->refs == 0 && (b->persistent || (!in_frame_ && b->bytes >= 16u * 1024 * 1024))) {
++        if (--b->refs == 0 && (b->persistent || (!in_frame_ && b->bytes >= kIdleTrimMinBytes))) {
              buffers_.erase(std::remove(buffers_.begin(), buffers_.end(), b), buffers_.end());
              destroy_buffer(b);
              delete b;
-@@ -537,13 +604,18 @@
+@@ -537,13 +611,18 @@
          if (!bytes || (dst == src && dst_offset == src_offset)) return true;
          std::lock_guard<std::mutex> lock(dispatch_mutex_);
          const auto start = diagnostic_start();
@@ -167,7 +183,7 @@
          transfer_timing("copy", bytes, start);
          return true;
      }
-@@ -554,12 +626,22 @@
+@@ -554,12 +633,22 @@
          if (!bytes) return true;
          std::lock_guard<std::mutex> lock(dispatch_mutex_);
          const auto start = diagnostic_start();
@@ -192,7 +208,7 @@
                  VkBufferCopy range{VkDeviceSize(src_offset + offset), 0, VkDeviceSize(chunk)};
                  vkCmdCopyBuffer(command, src->handle, read_staging_.handle, 1, &range);
                  VkBufferMemoryBarrier barrier{};
-@@ -634,65 +716,108 @@
+@@ -634,65 +723,139 @@
          ComputePipeline* pipeline = get_pipeline(*spec, error);
          if (!pipeline) return false;
  
@@ -226,11 +242,6 @@
 -            writes[i].descriptorCount = 1;
 -            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 -            writes[i].pBufferInfo = &infos[i];
--        }
--        vkUpdateDescriptorSets(device_, uint32_t(writes.size()), writes.data(), 0, nullptr);
--
--        const bool submitted = submit_sync([&](VkCommandBuffer command) {
--                device_barrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 +        // Chunk only very heavy kernels into responsive ~15-40ms slices on mobile.
 +        size_t batch = groups_x;
 +        bool flush_chunks = false;
@@ -244,8 +255,11 @@
 +                batch = heavy_batch_;
 +                flush_chunks = true;
 +            }
-+        }
-+
+         }
+-        vkUpdateDescriptorSets(device_, uint32_t(writes.size()), writes.data(), 0, nullptr);
+ 
+-        const bool submitted = submit_sync([&](VkCommandBuffer command) {
+-                device_barrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 +        if (flush_chunks && cmd_open_) {
 +            if (!flush_locked(error)) return false;
 +        }
@@ -298,9 +312,6 @@
 -            }, "Vulkan compute dispatch", error);
 -        vkDestroyDescriptorPool(device_, descriptor_pool, nullptr);
 -        return submitted;
--    }
--
--    bool flush(std::string&) override { return true; }  // dispatch is synchronous for this milestone
 +            }
 +            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->pipeline);
 +            vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->layout,
@@ -326,8 +337,9 @@
 +            if (!flush_locked(error)) return false;
 +        }
 +        return true;
-+    }
-+
+     }
+ 
+-    bool flush(std::string&) override { return true; }  // dispatch is synchronous for this milestone
 +    bool flush(std::string& error) override {
 +        std::lock_guard<std::mutex> lock(dispatch_mutex_);
 +        return flush_locked(error);
@@ -345,6 +357,37 @@
 -        // valid after the engine and VkDevice are destroyed, just as a Metal
 -        // texture keeps its own result alive after the render's buffers go.
 -        void* pixels = std::malloc(buffer->bytes);
++        // Fast zero-intermediate-RGBA16 path: allocate only RGBA8 (half the size, AFTER
++        // trim_pool(0) has already released GPU planes) and convert in 128-row chunks.
++        if (auto* rb = harmony_perf::current_rgba8_readback();
++            rb && rb->width == width && rb->height == height) {
++            const size_t out_bytes8 = size_t(width) * height * 4u;
++            uint8_t* dst8 = static_cast<uint8_t*>(std::malloc(out_bytes8));
++            if (!dst8) { error = "cannot allocate Vulkan RGBA8 result pixels"; return nullptr; }
++            const size_t row_bytes16 = size_t(row_stride_px) * 4u * sizeof(uint16_t);
++            const uint32_t chunk_rows = std::max<uint32_t>(1u, std::min<uint32_t>(height, 128u));
++            std::vector<uint16_t> chunk_buf(size_t(chunk_rows) * row_stride_px * 4u);
++            const size_t row_len = size_t(width) * 4u;
++            const size_t stride4 = size_t(row_stride_px) * 4u;
++            for (uint32_t y0 = 0; y0 < height; y0 += chunk_rows) {
++                const uint32_t rows = std::min(chunk_rows, height - y0);
++                if (!read(buffer, size_t(y0) * row_bytes16, chunk_buf.data(), size_t(rows) * row_bytes16, error)) {
++                    std::free(dst8);
++                    return nullptr;
++                }
++                for (uint32_t r = 0; r < rows; ++r) {
++                    const uint16_t* src = chunk_buf.data() + size_t(r) * stride4;
++                    uint8_t* dst = dst8 + size_t(y0 + r) * row_len;
++                    for (size_t k = 0; k < row_len; ++k) {
++                        const uint32_t x = uint32_t(src[k]) + 128u;
++                        dst[k] = static_cast<uint8_t>((x - (x >> 8)) >> 8);
++                    }
++                }
++            }
++            rb->owned_rgba8 = dst8;
++            rb->completed = true;
++            return dst8;
++        }
 +        void* pixels = std::malloc(bytes);
          if (!pixels) { error = "cannot allocate Vulkan result pixels"; return nullptr; }
 -        if (!read(buffer, 0, pixels, buffer->bytes, error)) {
@@ -352,7 +395,7 @@
              std::free(pixels);
              return nullptr;
          }
-@@ -723,9 +848,9 @@
+@@ -723,9 +886,9 @@
          return out;
      }
      size_t trim_pool(size_t keep_bytes) override {
@@ -364,19 +407,10 @@
          std::lock_guard<std::mutex> lock(buffers_mutex_);
          size_t total = 0, freed = 0;
          for (const Buffer* b : buffers_) if (!b->persistent) total += b->bytes;
-@@ -777,35 +902,106 @@
+@@ -777,38 +940,112 @@
  
      // Caller holds dispatch_mutex_: one queue and command pool, and synchronous
      // completion before any staging allocation or pooled buffer can be reused.
--    template <typename Record>
--    bool submit_sync(Record&& record, const char* operation, std::string& error) {
--        VkCommandBufferAllocateInfo allocate_info{};
--        allocate_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
--        allocate_info.commandPool = command_pool_;
--        allocate_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
--        allocate_info.commandBufferCount = 1;
--        VkCommandBuffer command = VK_NULL_HANDLE;
--        VkResult result = vkAllocateCommandBuffers(device_, &allocate_info, &command);
 +    static void narrow_barrier(VkCommandBuffer command, VkPipelineStageFlags src_stage,
 +                               VkPipelineStageFlags dst_stage, VkAccessFlags src_access,
 +                               VkAccessFlags dst_access) {
@@ -390,21 +424,22 @@
 +    bool ensure_cmd_open(std::string& error) {
 +        if (cmd_open_) return true;
 +        VkResult result = vkResetCommandBuffer(cmd_, 0);
-         if (result == VK_SUCCESS) {
-             VkCommandBufferBeginInfo begin{};
-             begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-             begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
--            result = vkBeginCommandBuffer(command, &begin);
++        if (result == VK_SUCCESS) {
++            VkCommandBufferBeginInfo begin{};
++            begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
++            begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 +            result = vkBeginCommandBuffer(cmd_, &begin);
 +        }
 +        if (result != VK_SUCCESS) { error = vk_error("vkBeginCommandBuffer", result); return false; }
 +        cmd_open_ = true;
++        cmd_open_atomic_.store(true, std::memory_order_release);
 +        cmd_has_commands_ = false;
 +        return true;
 +    }
 +
 +    bool flush_locked(std::string& error) {
 +        if (!cmd_open_) {
++            cmd_open_atomic_.store(false, std::memory_order_release);
 +            if (desc_sets_used_ > 0) {
 +                vkResetDescriptorPool(device_, desc_pool_, 0);
 +                desc_sets_used_ = 0;
@@ -423,6 +458,7 @@
 +            if (result == VK_SUCCESS) result = vkResetFences(device_, 1, &fence_);
 +        }
 +        cmd_open_ = false;
++        cmd_open_atomic_.store(false, std::memory_order_release);
 +        cmd_has_commands_ = false;
 +        if (desc_sets_used_ > 0) {
 +            vkResetDescriptorPool(device_, desc_pool_, 0);
@@ -433,14 +469,22 @@
 +        return true;
 +    }
 +
-+    template <typename Record>
-+    bool submit_sync(Record&& record, const char* operation, std::string& error) {
+     template <typename Record>
+     bool submit_sync(Record&& record, const char* operation, std::string& error) {
+-        VkCommandBufferAllocateInfo allocate_info{};
+-        allocate_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+-        allocate_info.commandPool = command_pool_;
+-        allocate_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+-        allocate_info.commandBufferCount = 1;
+-        VkCommandBuffer command = VK_NULL_HANDLE;
+-        VkResult result = vkAllocateCommandBuffers(device_, &allocate_info, &command);
 +        if (cmd_open_ && !flush_locked(error)) return false;
 +        VkResult result = vkResetCommandBuffer(cmd_, 0);
-+        if (result == VK_SUCCESS) {
-+            VkCommandBufferBeginInfo begin{};
-+            begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-+            begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+         if (result == VK_SUCCESS) {
+             VkCommandBufferBeginInfo begin{};
+             begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+             begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+-            result = vkBeginCommandBuffer(command, &begin);
 +            result = vkBeginCommandBuffer(cmd_, &begin);
              if (result == VK_SUCCESS) {
 -                record(command);
@@ -455,18 +499,17 @@
 -                submit.pCommandBuffers = &command;
 -                result = vkQueueSubmit(queue_, 1, &submit, VK_NULL_HANDLE);
 -                if (result == VK_SUCCESS) result = vkQueueWaitIdle(queue_);
--            }
--            vkFreeCommandBuffers(device_, command_pool_, 1, &command);
 +                submit.pCommandBuffers = &cmd_;
 +                result = vkQueueSubmit(queue_, 1, &submit, fence_);
 +                if (result == VK_SUCCESS) result = vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
 +                if (result == VK_SUCCESS) result = vkResetFences(device_, 1, &fence_);
-+            }
+             }
+-            vkFreeCommandBuffers(device_, command_pool_, 1, &command);
          }
          if (result != VK_SUCCESS) { error = vk_error(operation, result); return false; }
-+        return true;
-+    }
-+
+         return true;
+     }
+ 
 +    bool mapped_range_offset(const Buffer& buf, size_t offset, size_t bytes, bool flush_op, std::string& error) {
 +        if (buf.memory_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) return true;
 +        const VkDeviceSize atom = properties_.limits.nonCoherentAtomSize;
@@ -485,18 +528,58 @@
 +            error = vk_error(flush_op ? "vkFlushMappedMemoryRanges" : "vkInvalidateMappedMemoryRanges", result);
 +            return false;
 +        }
-         return true;
-     }
- 
-@@ -883,6 +1079,21 @@
++        return true;
++    }
++
+     static void device_barrier(VkCommandBuffer command, VkPipelineStageFlags destination_stage,
+                                VkAccessFlags destination_access) {
+         VkMemoryBarrier barrier{};
+@@ -883,12 +1120,82 @@
          const auto start = diagnostic_start();
          BufferRef out = allocate(bytes, persistent, error);
          if (!out) return {};
+-        std::lock_guard<std::mutex> lock(dispatch_mutex_);
+-        if (!ensure_staging(upload_staging_, std::min(bytes, staging_chunk_bytes_), false, error)) return {};
++        const auto rgba8_req = harmony_perf::current_rgba8_upload();
++        const bool is_rgba8_direct = !narrow && raw && rgba8_req.pixels &&
++            raw == static_cast<const void*>(rgba8_req.pixels) &&
++            bytes == rgba8_req.pixel_count * 3u * sizeof(float);
++        const auto rgb16u_req = harmony_perf::current_rgb16u_upload();
++        const bool is_rgb16u_direct = !narrow && raw && rgb16u_req.samples &&
++            raw == static_cast<const void*>(rgb16u_req.samples) &&
++            bytes == rgb16u_req.sample_count * sizeof(float);
++        struct U8Lut { float v[256]; };
++        static const U8Lut u8_lut_table = [] {
++            U8Lut t{};
++            for (int i = 0; i < 256; ++i) t.v[i] = float(i) / 255.0f;
++            return t;
++        }();
++        const float* u8_lut = u8_lut_table.v;
++        static const std::vector<float> u16_lut = [] {
++            std::vector<float> t(65536);
++            for (size_t i = 0; i < 65536; ++i) t[i] = static_cast<float>(static_cast<double>(i) / 65535.0);
++            return t;
++        }();
 +        // Zero-copy direct write on unified-memory GPUs (DEVICE_LOCAL | HOST_VISIBLE).
 +        // `out` was freshly allocated or free (not in_flight_refs_), so host writes
 +        // strictly precede any future vkQueueSubmit referencing `out`.
 +        if (out.get()->mapped) {
-+            if (narrow) {
++            if (is_rgba8_direct) {
++                float* dst = static_cast<float*>(out.get()->mapped);
++                const uint8_t* src = rgba8_req.pixels;
++                const size_t npx = rgba8_req.pixel_count;
++                for (size_t i = 0; i < npx; ++i) {
++                    dst[i * 3u + 0u] = u8_lut[src[i * 4u + 0u]];
++                    dst[i * 3u + 1u] = u8_lut[src[i * 4u + 1u]];
++                    dst[i * 3u + 2u] = u8_lut[src[i * 4u + 2u]];
++                }
++            } else if (is_rgb16u_direct) {
++                float* dst = static_cast<float*>(out.get()->mapped);
++                const uint16_t* src = rgb16u_req.samples;
++                const size_t count = rgb16u_req.sample_count;
++                const float* lut16 = u16_lut.data();
++                for (size_t i = 0; i < count; ++i) dst[i] = lut16[src[i]];
++            } else if (narrow) {
 +                float* dst = static_cast<float*>(out.get()->mapped);
 +                const size_t count = bytes / sizeof(float);
 +                for (size_t i = 0; i < count; ++i) dst[i] = float(narrow[i]);
@@ -507,21 +590,115 @@
 +            transfer_timing("upload_direct", bytes, start);
 +            return out;
 +        }
-         std::lock_guard<std::mutex> lock(dispatch_mutex_);
-         if (!ensure_staging(upload_staging_, std::min(bytes, staging_chunk_bytes_), false, error)) return {};
++        std::lock_guard<std::mutex> lock(dispatch_mutex_);
++        const size_t chunk_cap = is_rgba8_direct
++            ? (staging_chunk_bytes_ / (3u * sizeof(float))) * (3u * sizeof(float))
++            : staging_chunk_bytes_;
++        if (!ensure_staging(upload_staging_, std::min(bytes, chunk_cap), false, error)) return {};
          for (size_t offset = 0; offset < bytes;) {
-@@ -926,8 +1137,9 @@
-         std::lock_guard<std::mutex> lock(buffers_mutex_);
-         if (!persistent) {
+-            const size_t chunk = std::min(bytes - offset, staging_chunk_bytes_);
+-            if (narrow) {
++            const size_t chunk = std::min(bytes - offset, chunk_cap);
++            if (is_rgba8_direct) {
+                 float* dst = static_cast<float*>(upload_staging_.mapped);
++                const size_t first_px = offset / (3u * sizeof(float));
++                const size_t count_px = chunk / (3u * sizeof(float));
++                const uint8_t* src = rgba8_req.pixels + first_px * 4u;
++                for (size_t i = 0; i < count_px; ++i) {
++                    dst[i * 3u + 0u] = u8_lut[src[i * 4u + 0u]];
++                    dst[i * 3u + 1u] = u8_lut[src[i * 4u + 1u]];
++                    dst[i * 3u + 2u] = u8_lut[src[i * 4u + 2u]];
++                }
++            } else if (is_rgb16u_direct) {
++                float* dst = static_cast<float*>(upload_staging_.mapped);
++                const size_t first_s = offset / sizeof(float);
++                const size_t count_s = chunk / sizeof(float);
++                const uint16_t* src = rgb16u_req.samples + first_s;
++                const float* lut16 = u16_lut.data();
++                for (size_t i = 0; i < count_s; ++i) dst[i] = lut16[src[i]];
++            } else if (narrow) {
++                float* dst = static_cast<float*>(upload_staging_.mapped);
+                 for (size_t i = 0; i < chunk / sizeof(float); ++i)
+                     dst[i] = float(narrow[offset / sizeof(float) + i]);
+             } else {
+@@ -923,23 +1230,63 @@
+             error = "invalid Vulkan buffer size";
+             return {};
+         }
+-        std::lock_guard<std::mutex> lock(buffers_mutex_);
+-        if (!persistent) {
++        auto find_best = [&]() -> Buffer* {
              Buffer* best = nullptr;
 +            const size_t max_match = std::max<size_t>(bytes * 2u, 4096u);
              for (Buffer* b : buffers_)
 -                if (!b->persistent && b->refs == 0 && b->bytes >= bytes &&
 +                if (!b->persistent && b->refs == 0 && b->bytes >= bytes && b->bytes <= max_match &&
                      (!best || b->bytes < best->bytes)) best = b;
-             if (best) {
-                 best->refs = 1;
-@@ -985,8 +1197,21 @@
+-            if (best) {
+-                best->refs = 1;
+-                ++audit_.reuses;
+-                audit_.reuse_bytes_requested += bytes;
+-                audit_.reuse_bytes_taken += best->bytes;
+-                if (best->bytes > audit_.reuse_max_taken) {
+-                    audit_.reuse_max_taken = best->bytes;
+-                    audit_.reuse_max_taken_for_request = bytes;
++            return best;
++        };
++        auto take_reused = [&](Buffer* best) -> BufferRef {
++            best->refs = 1;
++            ++audit_.reuses;
++            audit_.reuse_bytes_requested += bytes;
++            audit_.reuse_bytes_taken += best->bytes;
++            if (best->bytes > audit_.reuse_max_taken) {
++                audit_.reuse_max_taken = best->bytes;
++                audit_.reuse_max_taken_for_request = bytes;
++            }
++            update_high_water();
++            return BufferRef(this, best);
++        };
++
++        std::unique_lock<std::mutex> lock(buffers_mutex_);
++        if (!persistent) {
++            if (Buffer* best = find_best()) return take_reused(best);
++        }
++        // Flush in-flight commands when a sizable allocation misses the free
++        // pool so scratch buffers released by earlier passes can be reused
++        // immediately instead of growing GPU memory across an open batch.
++        if (bytes >= kIdleTrimMinBytes && cmd_open_atomic_.load(std::memory_order_acquire)) {
++            lock.unlock();
++            {
++                std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
++                if (!flush_locked(error)) return {};
++            }
++            lock.lock();
++            if (!persistent) {
++                if (Buffer* best = find_best()) return take_reused(best);
++            }
++        }
++        if (bytes >= kIdleTrimMinBytes) {
++            size_t total_bytes = 0;
++            for (const Buffer* existing : buffers_) {
++                total_bytes += existing->bytes;
++            }
++            while (total_bytes + bytes > kPoolSoftCapBytes) {
++                Buffer* victim = nullptr;
++                for (Buffer* existing : buffers_) {
++                    if (!existing->persistent && existing->refs == 0 &&
++                        (!victim || existing->bytes > victim->bytes)) {
++                        victim = existing;
++                    }
+                 }
+-                update_high_water();
+-                return BufferRef(this, best);
++                if (!victim) break;
++                total_bytes -= victim->bytes;
++                buffers_.erase(std::remove(buffers_.begin(), buffers_.end(), victim), buffers_.end());
++                destroy_buffer(victim);
++                delete victim;
+             }
+         }
+         auto b = std::make_unique<Buffer>();
+@@ -985,8 +1332,21 @@
                  if (readback && (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) score += 8;
                  if (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) score += 4;
                  if (!(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) score += 2;
@@ -545,7 +722,7 @@
              }
              if (score > best_score) {
                  memory_index = i;
-@@ -1007,7 +1232,7 @@
+@@ -1007,7 +1367,7 @@
          b.allocation_bytes = requirements.size;
          result = vkAllocateMemory(device_, &allocate_info, nullptr, &b.memory);
          if (result == VK_SUCCESS) result = vkBindBufferMemory(device_, b.handle, b.memory, 0);
@@ -554,7 +731,7 @@
              result = vkMapMemory(device_, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped);
          if (result != VK_SUCCESS) {
              error = vk_error("Vulkan buffer memory", result);
-@@ -1093,6 +1318,7 @@
+@@ -1093,6 +1453,7 @@
              stage.pSpecializationInfo = &special;
              VkComputePipelineCreateInfo pipeline_create{};
              pipeline_create.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -562,17 +739,21 @@
              pipeline_create.stage = stage;
              pipeline_create.layout = p.layout;
              result = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipeline_create,
-@@ -1123,7 +1349,20 @@
+@@ -1123,13 +1484,30 @@
      VkDevice device_ = VK_NULL_HANDLE;
      VkQueue queue_ = VK_NULL_HANDLE;
      uint32_t queue_family_ = 0;
 +    static constexpr uint32_t kMaxDescSets = 512;
++    static constexpr size_t kIdleTrimMinBytes = 256u * 1024u;
++    static constexpr size_t kPoolSoftCapBytes = 84u * 1024u * 1024u;
++    static constexpr size_t kDefaultStagingBytes = 4u * 1024u * 1024u;
      VkCommandPool command_pool_ = VK_NULL_HANDLE;
 +    VkCommandBuffer cmd_ = VK_NULL_HANDLE;
 +    VkFence fence_ = VK_NULL_HANDLE;
 +    VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
 +    bool dispatch_base_ = false;
 +    bool cmd_open_ = false;
++    std::atomic<bool> cmd_open_atomic_{false};
 +    bool cmd_has_commands_ = false;
 +    bool in_frame_ = false;
 +    bool prefer_cached_ = false;
@@ -583,3 +764,10 @@
      std::unordered_map<std::string, ComputePipeline> pipelines_;
      mutable std::mutex buffers_mutex_;
      std::mutex dispatch_mutex_;
+     Buffer upload_staging_;
+     Buffer read_staging_;
+-    size_t staging_chunk_bytes_ = kMaxStagingBytes;
++    size_t staging_chunk_bytes_ = kDefaultStagingBytes;
+     bool transfer_timings_ = false;
+     std::vector<Buffer*> buffers_;
+     PoolAudit audit_;
