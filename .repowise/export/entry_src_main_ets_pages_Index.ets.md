@@ -77,3 +77,7 @@ _以及另外 5 项。_
 - `native/raw_decode.cpp`: 共同提交 4 次 (最近一次共同修改于 2026-11-25)
 - `entry/src/main/ets/entryability/EntryAbility.ets`: 共同提交 5 次 (最近一次共同修改于 2026-12-01)
 - `entry/src/main/ets/pages/Settings.ets`: 共同提交 4 次 (最近一次共同修改于 2026-11-25)
+
+## 材料库初始化与打包
+
+编辑器启动时读取 `stocks.json` 建立胶片和相纸列表，再按引擎版本戳准备沙箱资源。构建 entry HAP 前，Hvigor 的 `verifyMaterialResources` 任务检查原生库、版本戳、引擎清单中的每个文件，以及目录中每款材料对应的配置。新工作树先执行 `scripts/stage-app.sh` 准备这些资源，缺项时构建会指出文件并终止。
