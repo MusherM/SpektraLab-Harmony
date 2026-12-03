@@ -887,7 +887,7 @@ struct Index {
   private activeItem(): BatchPhotoState | undefined { return this.batchItems[this.activeIndex]; }
   private bumpBatch(): void { this.batchRevision++; }
   private hasStagePhoto(): boolean {
-    return !!(this.original || this.croppedOriginal || this.preview || this.croppedPreview ||
+    return !!(this.input || this.original || this.croppedOriginal || this.preview || this.croppedPreview ||
       this.tonedFull || this.croppedToned || this.framed);
   }
 
@@ -3732,6 +3732,11 @@ struct Index {
     if (cachedHit) {
       this.photoCache.delete(targetId);
       this.photoCacheLru.remove(targetId);
+      if (!cachedHit.original && cachedHit.input && !cachedHit.linear && cachedHit.rawRotation === 0) {
+        try {
+          cachedHit.original = orientedPixelMap(cachedHit.input, cachedHit.widthPx, cachedHit.heightPx, 0);
+        } catch (_) {}
+      }
       const canUseCached = isFinalLayerReady(item, this.snapshotForCachedEntry(cachedHit), this.expectedKeysForItem(item)) ||
         (!!cachedHit.input && hasBatchMaterials(item)) ||
         (!!cachedHit.original && (!!cachedHit.input || (!cachedHit.originalFromDisk && !cachedHit.linear && cachedHit.rawRotation === 0)));
@@ -3817,8 +3822,18 @@ struct Index {
       if (warmed) {
         this.photoCache.delete(targetId);
         this.photoCacheLru.remove(targetId);
-        await this.restoreCachedBatchItem(index, item, warmed, undefined, revision, noticeAfterLoad, startedAt);
-        return;
+        if (!warmed.original && warmed.input && !warmed.linear && warmed.rawRotation === 0) {
+          try {
+            warmed.original = orientedPixelMap(warmed.input, warmed.widthPx, warmed.heightPx, 0);
+          } catch (_) {}
+        }
+        const canUseWarmed = this.hasAnyCachedPixelMap(warmed) ||
+          (!!warmed.input && hasBatchMaterials(item));
+        if (canUseWarmed) {
+          await this.restoreCachedBatchItem(index, item, warmed, undefined, revision, noticeAfterLoad, startedAt);
+          return;
+        }
+        this.releaseOrDeferCachedEntry(targetId, warmed);
       }
     }
 
@@ -4015,13 +4030,14 @@ struct Index {
   private async reloadActiveStateFromItem(): Promise<void> {
     const active = this.activeItem();
     if (!active || !this.hasStagePhoto()) return;
+    const request = ++this.materialRequest;
     const targetId = active.id;
     if (!this.original || this.stageOriginalFromDisk || (hasBatchMaterials(active) && !this.input)) {
       const ok = await this.ensureActiveStageHydrated({
         needInput: hasBatchMaterials(active),
         needOriginal: true
       });
-      if (!ok || !this.editorActive || this.stagePhotoId !== targetId) return;
+      if (!ok || !this.editorActive || this.stagePhotoId !== targetId || request !== this.materialRequest) return;
     }
     if (!this.original || this.stageOriginalFromDisk) return;
     this.stopPreview(false);
@@ -4093,9 +4109,12 @@ struct Index {
     const item = this.batchItems[index];
     if (!item) return;
     if (index === this.activeIndex && (!this.original || this.stageOriginalFromDisk) && this.hasStagePhoto()) {
+      const request = ++this.materialRequest;
       const targetId = item.id;
       const ok = await this.ensureActiveStageHydrated({ needOriginal: true });
-      if (!ok || !this.editorActive || this.stagePhotoId !== targetId) return;
+      if (!ok || !this.editorActive || this.stagePhotoId !== targetId || request !== this.materialRequest) return;
+    } else if (index === this.activeIndex) {
+      this.materialRequest++;
     }
     resetBatchPhoto(item, DEFAULT_PAPER);
     this.invalidateLookThumb(item.id);
