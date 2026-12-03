@@ -114,6 +114,8 @@ assert.ok(!creditsSource.includes('ANIMATOR_DURATION_SCALE'), 'Credits.ets shoul
 
 const abilitySource = readFileSync(new URL('../entry/src/main/ets/entryability/EntryAbility.ets', import.meta.url), 'utf8');
 assert.ok(abilitySource.includes("AppStorage.get<boolean>('creditsImmersive')"), 'EntryAbility.ets should guard safeInsets updates while creditsImmersive is active');
+assert.ok(abilitySource.includes('REFRESH_DARKROOM_WINDOW_METRICS') && abilitySource.includes('onWindowStageDestroy'), 'EntryAbility.ets should subscribe to and clean up window metrics refresh events');
+assert.ok(creditsSource.includes('REFRESH_DARKROOM_WINDOW_METRICS') && creditsSource.includes('creditsImmersiveSession'), 'Credits.ets should refresh darkroom window metrics on unfreeze with session guard');
 
 // 5. Top wordmark trigger hook & motionless transition in Index.ets
 const indexSource = readFileSync(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');

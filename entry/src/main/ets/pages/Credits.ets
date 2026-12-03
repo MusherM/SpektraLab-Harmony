@@ -30,6 +30,7 @@ interface BokehMoteSpec {
 const ECLIPSE_ANGLE_DEG: number = 44.1;
 const ECLIPSE_BOX_VP: number = 320;
 const ECLIPSE_DISK_VP: number = 144;
+let creditsImmersiveSession: number = 0;
 
 const BOKEH_MOTES: BokehMoteSpec[] = [
   { id: 'm1', xPercent: '24%', yPercent: '22%', sizeVp: 5, coreColor: '#CCFAD08A', midColor: '#44FAD08A', edgeColor: '#00FAD08A', baseOpacity: 0.42, layer: 0 },
@@ -100,6 +101,7 @@ struct Credits {
   private mainWindow: window.Window | undefined = undefined;
   private abilityContext?: common.UIAbilityContext;
   private barRestored: boolean = false;
+  private immersiveSession: number = 0;
 
   pageTransition() {
     PageTransitionEnter({ type: RouteType.Push, duration: 280, curve: Curve.EaseOut })
@@ -112,7 +114,8 @@ struct Credits {
       .opacity(0);
   }
 
-  private unfreezeWindowMetrics(): void {
+  private unfreezeWindowMetrics(session: number = this.immersiveSession): void {
+    if (session !== creditsImmersiveSession) return;
     AppStorage.setOrCreate('creditsImmersive', false);
     this.abilityContext?.eventHub.emit(REFRESH_DARKROOM_WINDOW_METRICS);
   }
@@ -120,9 +123,10 @@ struct Credits {
   private restoreSystemBars(): void {
     if (this.barRestored) return;
     this.barRestored = true;
+    const session = this.immersiveSession;
     const unfreeze = (): void => {
       setTimeout(() => {
-        this.unfreezeWindowMetrics();
+        this.unfreezeWindowMetrics(session);
       }, 220);
     };
     try {
@@ -143,20 +147,22 @@ struct Credits {
     this.barRestored = false;
     this.heartbeatArmed = false;
     this.enteredAtMs = Date.now();
+    const session = ++creditsImmersiveSession;
+    this.immersiveSession = session;
     // Freeze darkroom safe-area insets while immersive so underlying Index never stretches or shrinks on exit
     AppStorage.setOrCreate('creditsImmersive', true);
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     this.abilityContext = context;
     try {
       window.getLastWindow(context).then((win: window.Window) => {
-        if (!this.active || this.closing) return;
+        if (!this.active || this.closing || session !== creditsImmersiveSession) return;
         this.mainWindow = win;
         win.setWindowSystemBarEnable([]).catch(() => {});
       }).catch(() => {
-        if (this.active && !this.closing) this.unfreezeWindowMetrics();
+        if (this.active && !this.closing) this.unfreezeWindowMetrics(session);
       });
     } catch (_) {
-      this.unfreezeWindowMetrics();
+      this.unfreezeWindowMetrics(session);
     }
 
     this.prepareHaptics();

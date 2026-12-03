@@ -1111,6 +1111,7 @@ struct Index {
     return {
       hasInput: false,
       hasOriginal: disk.finalLayer === 'original',
+      originalFromDisk: disk.finalLayer === 'original' || disk.finalLayer === 'croppedOriginal',
       croppedOriginalKey: disk.finalLayer === 'croppedOriginal' ? disk.croppedOriginalKey : '',
       hasPreview: disk.finalLayer === 'preview',
       previewKey: disk.finalLayer === 'preview' ? disk.previewKey : '',
@@ -1809,6 +1810,7 @@ struct Index {
           let operation = 0;
           try {
             if (this.hasMaterials() && !this.preview && this.input && this.assets) {
+              const renderVersion = this.version;
               const renderFilm = this.goodFilm || this.film;
               const renderPaper = this.goodPaper || this.paper;
               const renderVals = this.goodFilm ? this.goodValues.slice() : this.values.slice();
@@ -1835,7 +1837,15 @@ struct Index {
               );
               task.setTransferList([inputCopy]);
               const nextPreview = await taskpool.execute(task, priority) as image.PixelMap;
-              if (!isAlive() || this.preview || this.rendering) {
+              const currentRenderKey = this.hasMaterials()
+                ? renderCacheKey(
+                  this.goodFilm || this.film,
+                  this.goodPaper || this.paper,
+                  this.goodFilm ? this.goodValues : this.values
+                )
+                : '';
+              if (!isAlive() || this.preview || this.rendering || renderVersion !== this.version ||
+                currentRenderKey !== wantRenderKey) {
                 nextPreview.release();
                 return false;
               }
@@ -1843,7 +1853,7 @@ struct Index {
               if (this.hasGeometry() && !this.croppedPreview) {
                 try { nextCroppedPreview = editedPhoto(nextPreview, this.geometry); } catch (_) {}
               }
-              if (!isAlive() || this.preview || this.rendering) {
+              if (!isAlive() || this.preview || this.rendering || renderVersion !== this.version) {
                 nextCroppedPreview?.release();
                 nextPreview.release();
                 return false;
@@ -1862,10 +1872,12 @@ struct Index {
               if (toneSource) {
                 const version = this.toneVersion;
                 const sentTone = this.tone.slice();
+                const sentToneKey = toneCacheKey(sentTone);
                 const baseKey = this.preview && this.stagePreviewKey ? this.stagePreviewKey : 'orig';
                 const nextToned = await this.renderToneOnPixelMap(toneSource, sentTone, priority);
                 const currentBaseKey = this.preview && this.stagePreviewKey ? this.stagePreviewKey : 'orig';
                 if (!isAlive() || this.tonedFull || this.toneRendering || version !== this.toneVersion ||
+                  !hasToneAdjustments(this.tone) || toneCacheKey(this.tone) !== sentToneKey ||
                   currentBaseKey !== baseKey || this.untonedFull() !== toneSource) {
                   nextToned.release();
                   return false;
@@ -1874,7 +1886,8 @@ struct Index {
                 if (this.hasGeometry() && !this.croppedToned) {
                   try { nextCroppedToned = editedPhoto(nextToned, this.geometry); } catch (_) {}
                 }
-                if (!isAlive() || this.tonedFull || this.toneRendering) {
+                if (!isAlive() || this.tonedFull || this.toneRendering || version !== this.toneVersion ||
+                  !hasToneAdjustments(this.tone) || toneCacheKey(this.tone) !== sentToneKey) {
                   nextCroppedToned?.release();
                   nextToned.release();
                   return false;
@@ -2006,6 +2019,7 @@ struct Index {
     return {
       hasInput: !!entry.input,
       hasOriginal: !!entry.original,
+      originalFromDisk: entry.originalFromDisk === true,
       croppedOriginalKey: entry.croppedOriginal ? entry.croppedOriginalKey : '',
       hasPreview: !!entry.preview,
       previewKey: entry.preview ? entry.previewKey : '',
@@ -2351,7 +2365,7 @@ struct Index {
       entry.input = undefined;
       entry.estimatedBytes = this.estimateEntryBytes(entry);
       this.photoCacheLru.updateBytes(targetId, entry.estimatedBytes);
-    } else if (!entry.linear && entry.rawRotation === 0 && entry.original) {
+    } else if (!entry.linear && entry.rawRotation === 0 && entry.original && !entry.originalFromDisk) {
       try {
         inputCopy = this.extractRgbaBuffer(entry.original);
       } catch (_) {
@@ -2487,7 +2501,7 @@ struct Index {
 
       // Async tone pass on taskpool (uses detached ArrayBuffer copy, zero PixelMap race).
       if (expected.tonedFullKey && (!entry.tonedFull || entry.tonedFullKey !== expected.tonedFullKey)) {
-        const toneSource = expected.renderKey ? entry.preview : entry.original;
+        const toneSource = expected.renderKey ? entry.preview : (entry.originalFromDisk ? undefined : entry.original);
         if (!toneSource) return;
         const sentTone = liveItem.tone.slice();
         const sentToneFullKey = expected.tonedFullKey;
@@ -2546,7 +2560,7 @@ struct Index {
         entry.croppedToned = undefined;
         entry.croppedTonedKey = '';
       } else {
-        if (!expected.renderKey && !expected.tonedFullKey && entry.original &&
+        if (!expected.renderKey && !expected.tonedFullKey && entry.original && !entry.originalFromDisk &&
           (!entry.croppedOriginal || entry.croppedOriginalKey !== geomKey)) {
           entry.croppedOriginal?.release();
           entry.croppedOriginal = editedPhoto(entry.original, liveItem.geometry);
@@ -2575,9 +2589,11 @@ struct Index {
         const liveOverlay = liveBorder.width > 0 ? (this.borderOverlayCache.get(liveBorder.id) ?? overlay) : undefined;
         if (liveBorder.id && (liveBorder.width === 0 || liveOverlay)) {
           const framing = liveItem.borderFramings.get(this.framingKey(liveBorder, liveItem.geometry.angle));
-          const fullMap = entry.tonedFull ?? entry.preview ?? entry.original;
+          const usableOriginal = entry.originalFromDisk ? undefined : entry.original;
+          const usableCroppedOriginal = entry.originalFromDisk ? undefined : entry.croppedOriginal;
+          const fullMap = entry.tonedFull ?? entry.preview ?? usableOriginal;
           const baseMap = entry.croppedToned ?? entry.tonedFull ?? entry.croppedPreview ?? entry.preview ??
-            entry.croppedOriginal ?? entry.original;
+            usableCroppedOriginal ?? usableOriginal;
           const borderSrc = framing ? fullMap : baseMap;
           if (borderSrc) {
             const borderFilmName = this.borderFilm(expected.renderKey ? liveItem.film : '');
@@ -2742,11 +2758,13 @@ struct Index {
   private hasGeometry(): boolean { return this.geometry.angle !== 0 || hasCrop(this.geometry); }
 
   private untonedFull(): image.PixelMap | undefined {
-    return this.hasMaterials() ? this.preview : this.original;
+    return this.hasMaterials() ? this.preview : (this.stageOriginalFromDisk ? undefined : this.original);
   }
 
   private untonedDisplayBase(): image.PixelMap | undefined {
-    return this.croppedPreview ?? this.preview ?? this.croppedOriginal ?? this.original;
+    return this.hasMaterials()
+      ? (this.croppedPreview ?? this.preview)
+      : (this.croppedOriginal ?? this.original);
   }
 
   private effectiveFull(): image.PixelMap | undefined {
@@ -2764,7 +2782,8 @@ struct Index {
   }
 
   private activeColorFilter(): ColorFilter {
-    if (!this.compare && this.toneDragging && !this.framed && this.untonedFull() && hasToneAdjustments(this.tone)) {
+    if (!this.compare && this.toneDragging && !this.framed && this.untonedDisplayBase() &&
+      hasToneAdjustments(this.tone)) {
       return new ColorFilter(buildToneColorMatrix(this.tone[0], this.tone[1], this.tone[2], 1));
     }
     return IDENTITY_COLOR_FILTER;
@@ -3015,10 +3034,10 @@ struct Index {
       const overlay = await this.getOrLoadBorderOverlay(border);
       if (request !== this.borderRequest || !this.editorActive || this.stagePhotoId !== targetId) return;
       const framing = this.framingFor(border);
+      const needPreview = this.hasMaterials() && !this.preview;
+      const needTone = hasToneAdjustments(this.tone) && !this.tonedFull;
       let photo = framing ? this.effectiveFull() : this.borderBase();
-      if (!photo || this.stageOriginalFromDisk) {
-        const needPreview = this.hasMaterials() && !this.preview;
-        const needTone = hasToneAdjustments(this.tone) && !this.tonedFull;
+      if (!photo || this.stageOriginalFromDisk || needPreview || needTone) {
         const ok = await this.ensureActiveStageHydrated({
           needInput: needPreview,
           needOriginal: true,
@@ -3992,14 +4011,14 @@ struct Index {
     const active = this.activeItem();
     if (!active || !this.hasStagePhoto()) return;
     const targetId = active.id;
-    if (!this.original || (hasBatchMaterials(active) && !this.input)) {
+    if (!this.original || this.stageOriginalFromDisk || (hasBatchMaterials(active) && !this.input)) {
       const ok = await this.ensureActiveStageHydrated({
         needInput: hasBatchMaterials(active),
         needOriginal: true
       });
       if (!ok || !this.editorActive || this.stagePhotoId !== targetId) return;
     }
-    if (!this.original) return;
+    if (!this.original || this.stageOriginalFromDisk) return;
     this.stopPreview(false);
     this.toneVersion++;
     this.toneDragging = false;
@@ -4068,7 +4087,7 @@ struct Index {
   private async resetBatchItem(index: number): Promise<void> {
     const item = this.batchItems[index];
     if (!item) return;
-    if (index === this.activeIndex && !this.original && this.hasStagePhoto()) {
+    if (index === this.activeIndex && (!this.original || this.stageOriginalFromDisk) && this.hasStagePhoto()) {
       const targetId = item.id;
       const ok = await this.ensureActiveStageHydrated({ needOriginal: true });
       if (!ok || !this.editorActive || this.stagePhotoId !== targetId) return;
@@ -4282,8 +4301,8 @@ struct Index {
     this.cancelBatchPreload();
     this.toneVersion++;
     const targetId = this.stagePhotoId;
-    if ((!this.untonedFull() || this.stageOriginalFromDisk) && this.hasStagePhoto()) {
-      const needPreview = this.hasMaterials() && !this.preview;
+    const needPreview = this.hasMaterials() && !this.preview;
+    if ((!this.untonedFull() || this.stageOriginalFromDisk || needPreview) && this.hasStagePhoto()) {
       const ok = await this.ensureActiveStageHydrated({
         needInput: needPreview,
         needOriginal: true,
@@ -4291,6 +4310,7 @@ struct Index {
       });
       if (!ok || !this.editorActive || this.stagePhotoId !== targetId) return;
     }
+    if (this.hasMaterials() && !this.preview) return;
     const source = this.untonedFull();
     if (!source) return;
     if (!hasToneAdjustments(this.tone)) {
@@ -4327,6 +4347,7 @@ struct Index {
     this.toneRenderInFlight = true;
     try {
       while (this.editorActive && this.untonedFull()) {
+        if (this.hasMaterials() && !this.preview) break;
         const version = this.toneVersion;
         const sentTone = this.tone.slice();
         const activePhotoId = this.stagePhotoId;
@@ -5589,8 +5610,8 @@ struct Index {
   private adjustTone(toneIndex: number, value: number, mode: SliderChangeMode): void {
     if (!this.hasStagePhoto()) return;
     this.cancelBatchPreload();
-    if (mode === SliderChangeMode.Begin && (!this.untonedFull() || this.stageOriginalFromDisk)) {
-      const needPreview = this.hasMaterials() && !this.preview;
+    const needPreview = this.hasMaterials() && !this.preview;
+    if (mode === SliderChangeMode.Begin && (!this.untonedFull() || this.stageOriginalFromDisk || needPreview)) {
       void this.ensureActiveStageHydrated({
         needInput: needPreview,
         needOriginal: true,

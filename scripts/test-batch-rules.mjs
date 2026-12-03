@@ -742,4 +742,36 @@ assert.equal(rawPlan[0].stage, 'decode');
 assert.equal(rawPlan[1].id, 'r3');
 assert.equal(rawPlan[1].stage, 'decode');
 
+// 16. Disk-restored JPEG originals satisfy display-only hits, but force source re-decode before any edit/precompute
+const diskOrigItem = createBatchPhoto('d1', 'file://d1.png', 'D1.PNG', DEFAULT_PAPER);
+const diskOrigSnap = {
+  hasInput: false,
+  hasOriginal: true,
+  originalFromDisk: true,
+  croppedOriginalKey: '',
+  hasPreview: false,
+  previewKey: '',
+  croppedPreviewKey: '',
+  hasTonedFull: false,
+  tonedFullKey: '',
+  croppedTonedKey: '',
+  hasFramed: false,
+  framedKey: ''
+};
+const diskUnmodifiedExpected = computeExpectedCacheKeys(diskOrigItem, '', '');
+assert.equal(isFinalLayerReady(diskOrigItem, diskOrigSnap, diskUnmodifiedExpected), true);
+assert.equal(evaluatePhotoCacheReadiness(diskOrigItem, diskOrigSnap, diskUnmodifiedExpected).decoded, true);
+
+const diskFilmItem = { ...diskOrigItem, film: 'kodak_gold_200', paper: DEFAULT_PAPER };
+const diskFilmExpected = computeExpectedCacheKeys(diskFilmItem, '', 'Kodak Gold 200');
+assert.equal(evaluatePhotoCacheReadiness(diskFilmItem, diskOrigSnap, diskFilmExpected).decoded, false);
+
+const diskToneItem = { ...diskOrigItem, tone: [10, 0, 0] };
+const diskToneExpected = computeExpectedCacheKeys(diskToneItem, '10,0,0', '');
+assert.equal(evaluatePhotoCacheReadiness(diskToneItem, diskOrigSnap, diskToneExpected).decoded, false);
+
+const diskBorderItem = { ...diskOrigItem, borderId: 'polaroid_classic' };
+const diskBorderExpected = computeExpectedCacheKeys(diskBorderItem, '', '');
+assert.equal(evaluatePhotoCacheReadiness(diskBorderItem, diskOrigSnap, diskBorderExpected).decoded, false);
+
 console.log('PASS: batch limits, delta sync, selective sync, live-sync exposure guard, cache LRU, directional prediction, full-batch precompute & compacted cache rules');

@@ -6,7 +6,7 @@
 
 `EntryAbility.ets` 定义了 `EntryAbility`。
 
-该文件 导入了 `entry/src/main/ets/common/AppLog.ets` 和 `entry/src/main/ets/common/ExportQuality.ets`。 该文件 属于 版本发布资料 层，并被其他层导入。 该文件 是一个入口点。
+该文件 导入了 `entry/src/main/ets/common/AppLog.ets`, `entry/src/main/ets/common/CreditsRules.ets` 和 `entry/src/main/ets/common/ExportQuality.ets`。 该文件 属于 版本发布资料 层，并被其他层导入。 该文件 是一个入口点。
 
 ## 公共 API
 
@@ -15,10 +15,11 @@
   - `onBackground() -> void`
   - `onCreate(want: Want) -> void`
   - `onWindowStageCreate(stage: window.WindowStage) -> Promise<void>`
+  - `onWindowStageDestroy() -> void`
 
 ## 依赖
 
-- `entry/src/main/ets/common/AppLog.ets`, `entry/src/main/ets/common/ExportQuality.ets`
+- `entry/src/main/ets/common/AppLog.ets`, `entry/src/main/ets/common/CreditsRules.ets`, `entry/src/main/ets/common/ExportQuality.ets`
 
 ## 变更历史
 

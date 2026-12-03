@@ -49,6 +49,7 @@ export interface ExpectedPhotoCacheKeys {
 export interface CachedPhotoKeysSnapshot {
   hasInput?: boolean;
   hasOriginal?: boolean;
+  originalFromDisk?: boolean;
   croppedOriginalKey: string;
   hasPreview: boolean;
   previewKey: string;
@@ -235,7 +236,8 @@ export function evaluatePhotoCacheReadiness(
   }
   const hasInput = snapshot.hasInput !== false;
   const hasOriginal = snapshot.hasOriginal !== false;
-  const canRecoverJpgInput = !item.linear && item.rawRotation === 0 && hasOriginal;
+  const hasUsableOriginal = hasOriginal && snapshot.originalFromDisk !== true;
+  const canRecoverJpgInput = !item.linear && item.rawRotation === 0 && hasUsableOriginal;
   const hasPendingCrop = item.pendingCropRatio.length > 0;
   const geomIsFull = expected.geometryKey === 'full';
 
@@ -257,7 +259,7 @@ export function evaluatePhotoCacheReadiness(
   }
 
   // If no film render is needed and tone isn't already satisfied, postprocess needs original when no film preview exists.
-  if (previewBaseReady && !expected.renderKey && !toneAlreadySatisfied && !hasOriginal) {
+  if (previewBaseReady && !expected.renderKey && !toneAlreadySatisfied && !hasUsableOriginal) {
     return {
       decoded: false,
       geometryReady: false,
