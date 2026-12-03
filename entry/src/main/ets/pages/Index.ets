@@ -1860,10 +1860,13 @@ struct Index {
             if (wantTone && hasToneAdjustments(this.tone) && !this.tonedFull) {
               const toneSource = this.preview ?? this.original;
               if (toneSource) {
+                const version = this.toneVersion;
                 const sentTone = this.tone.slice();
                 const baseKey = this.preview && this.stagePreviewKey ? this.stagePreviewKey : 'orig';
                 const nextToned = await this.renderToneOnPixelMap(toneSource, sentTone, priority);
-                if (!isAlive() || this.tonedFull || this.toneRendering) {
+                const currentBaseKey = this.preview && this.stagePreviewKey ? this.stagePreviewKey : 'orig';
+                if (!isAlive() || this.tonedFull || this.toneRendering || version !== this.toneVersion ||
+                  currentBaseKey !== baseKey || (this.preview ?? this.original) !== toneSource) {
                   nextToned.release();
                   return false;
                 }

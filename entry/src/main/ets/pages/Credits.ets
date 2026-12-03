@@ -11,7 +11,8 @@ import {
   CREDITS_HEARTBEAT_S2_DELAY_MS,
   CREDITS_HEARTBEAT_S2_DOWN_MS,
   CREDITS_HEARTBEAT_S2_UP_MS,
-  CreditsTimeline
+  CreditsTimeline,
+  REFRESH_DARKROOM_WINDOW_METRICS
 } from '../common/CreditsRules';
 
 interface BokehMoteSpec {
@@ -97,6 +98,7 @@ struct Credits {
   private softHapticSupported: boolean = false;
   private hardHapticSupported: boolean = false;
   private mainWindow: window.Window | undefined = undefined;
+  private abilityContext?: common.UIAbilityContext;
   private barRestored: boolean = false;
 
   pageTransition() {
@@ -110,12 +112,17 @@ struct Credits {
       .opacity(0);
   }
 
+  private unfreezeWindowMetrics(): void {
+    AppStorage.setOrCreate('creditsImmersive', false);
+    this.abilityContext?.eventHub.emit(REFRESH_DARKROOM_WINDOW_METRICS);
+  }
+
   private restoreSystemBars(): void {
     if (this.barRestored) return;
     this.barRestored = true;
     const unfreeze = (): void => {
       setTimeout(() => {
-        AppStorage.setOrCreate('creditsImmersive', false);
+        this.unfreezeWindowMetrics();
       }, 220);
     };
     try {
@@ -139,19 +146,17 @@ struct Credits {
     // Freeze darkroom safe-area insets while immersive so underlying Index never stretches or shrinks on exit
     AppStorage.setOrCreate('creditsImmersive', true);
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.abilityContext = context;
     try {
       window.getLastWindow(context).then((win: window.Window) => {
-        if (!this.active || this.closing) {
-          AppStorage.setOrCreate('creditsImmersive', false);
-          return;
-        }
+        if (!this.active || this.closing) return;
         this.mainWindow = win;
         win.setWindowSystemBarEnable([]).catch(() => {});
       }).catch(() => {
-        AppStorage.setOrCreate('creditsImmersive', false);
+        if (this.active && !this.closing) this.unfreezeWindowMetrics();
       });
     } catch (_) {
-      AppStorage.setOrCreate('creditsImmersive', false);
+      this.unfreezeWindowMetrics();
     }
 
     this.prepareHaptics();

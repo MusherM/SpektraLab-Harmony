@@ -1,3 +1,5 @@
+export const REFRESH_DARKROOM_WINDOW_METRICS: string = 'refreshDarkroomWindowMetrics';
+
 export const WORDMARK_HOLD_MS: number = 1200;
 export const WORDMARK_HAPTIC_HINT_MS: number = 320;
 export const WORDMARK_MOVE_CANCEL_VP: number = 18;

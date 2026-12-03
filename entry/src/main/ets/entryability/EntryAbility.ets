@@ -1,4 +1,5 @@
 import { AppLog } from '../common/AppLog';
+import { REFRESH_DARKROOM_WINDOW_METRICS } from '../common/CreditsRules';
 import { normalizeExportQuality } from '../common/ExportQuality';
 import { UIAbility, Want } from '@kit.AbilityKit';
 import BuildProfile from 'BuildProfile';
@@ -6,6 +7,8 @@ import { preferences } from '@kit.ArkData';
 import { window } from '@kit.ArkUI';
 
 export default class EntryAbility extends UIAbility {
+  private refreshWindowMetrics?: () => void;
+
   onForeground(): void { AppStorage.setOrCreate('appInForeground', true); }
 
   onBackground(): void { AppStorage.setOrCreate('appInForeground', false); }
@@ -47,10 +50,19 @@ export default class EntryAbility extends UIAbility {
       safeInsets();
       main.on('avoidAreaChange', safeInsets);
       main.on('windowSizeChange', safeInsets);
+      this.refreshWindowMetrics = safeInsets;
+      this.context.eventHub.on(REFRESH_DARKROOM_WINDOW_METRICS, safeInsets);
       await main.setWindowSystemBarProperties({ statusBarColor: '#171819', statusBarContentColor: '#EEEAE5',
         navigationBarColor: '#201F20', navigationBarContentColor: '#EEEAE5' });
     } finally {
       await stage.loadContent('pages/Index');
+    }
+  }
+
+  onWindowStageDestroy(): void {
+    if (this.refreshWindowMetrics) {
+      this.context.eventHub.off(REFRESH_DARKROOM_WINDOW_METRICS, this.refreshWindowMetrics);
+      this.refreshWindowMetrics = undefined;
     }
   }
 }
