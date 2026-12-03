@@ -1,0 +1,63 @@
+{
+  "version": "2.1.0",
+  "version_code": 16,
+  "previous_version": "2.0.0",
+  "source": "60b6649277fc37ce1d73085ee05c9d4abb38e421",
+  "checked_at_beijing": "2026-12-03 08:20",
+  "device_validation": {
+    "model": "Mate 70 Air",
+    "scope": "终版调试包，13 JPG + 7 RAW DNG，Kodak Gold 200",
+    "peak_pss_mb": [
+      292.3,
+      286.2
+    ],
+    "render_seconds": [
+      25.6,
+      23.6
+    ],
+    "sample_count": [
+      114,
+      112
+    ]
+  },
+  "raw_orientation": [
+    {
+      "id": "canon-cr2",
+      "rotation": 0,
+      "score": 0.98712,
+      "margin": 0.958857
+    },
+    {
+      "id": "nikon-nef",
+      "rotation": 0,
+      "score": 0.994309,
+      "margin": 0.678925
+    },
+    {
+      "id": "sony-arw",
+      "rotation": 0,
+      "score": 0.991985,
+      "margin": 0.949147
+    },
+    {
+      "id": "fuji-raf",
+      "rotation": 0,
+      "score": 0.912038,
+      "margin": 0.841665
+    },
+    {
+      "id": "huawei-dng",
+      "rotation": 90,
+      "score": 0.965726,
+      "margin": 0.881862
+    }
+  ],
+  "digests": {
+    "release 未签名 HAP": "26b2d1e60a3cc63cc2e234f48b4f19ad124a649d6a8139ba8cd12fbe58769680",
+    "发行签名 APP": "301b0f8ee574008e53b509b0cb4c2dd8d2ffd7dec555b9691c4a79c443b5adbe",
+    "中文更新日志": "e07ad05a8af89620a3f172d08972da2c7764751e219d83a4db262a57c24d98c2",
+    "RAW 方向验收记录": "4775868642e95581ae0fc84f158b00b83cd21472da7f4156b840a5d68c64a4fd",
+    "完整材料清单": "cb11e0b835e7e2921c4dbd00bfa1d188816357f5b4bc204381a4900b22f55dc0",
+    "边框资源清单": "80d498bef7d7d9edad1bd4eadb7d780bcd2b9f4bb38aaf5b62b512d8eafe11d7"
+  }
+}
