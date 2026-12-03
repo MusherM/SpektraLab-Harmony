@@ -33,6 +33,7 @@ export default class EntryAbility extends UIAbility {
     try {
       await main.setWindowLayoutFullScreen(true);
       const safeInsets = (): void => {
+        if (AppStorage.get<boolean>('creditsImmersive') === true) return;
         const rect = main.getWindowProperties().windowRect;
         AppStorage.setOrCreate('darkroomWindowWidth', rect.width);
         AppStorage.setOrCreate('darkroomWindowHeight', rect.height);

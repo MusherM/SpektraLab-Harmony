@@ -12,9 +12,11 @@ cancelOperation: (operation: number) => void
 
 ## 使用位置
 
-在 8 处已解析的调用位置被使用。
+在 10 处已解析的调用位置被使用。
 
 - `aboutToDisappear` 位于 `entry/src/main/ets/pages/Index.ets`
+- `cancelActiveDerivedHydration` 位于 `entry/src/main/ets/pages/Index.ets`
+- `cancelActiveHydration` 位于 `entry/src/main/ets/pages/Index.ets`
 - `cancelBatchExport` 位于 `entry/src/main/ets/pages/Index.ets`
 - `cancelBatchPreload` 位于 `entry/src/main/ets/pages/Index.ets`
 - `cancelRawPredecode` 位于 `entry/src/main/ets/pages/Index.ets`

@@ -14,7 +14,7 @@
 - `beginOperation: () => number`
 - `endOperation: (operation: number) => void`
 - `render: (resources: string, pixels: ArrayBuffer, width: number, height: number, params: string,…)`
-- `decodeRaw: (fd: number, cacheDir: string, operation?: number) => RawFrame`
+- `decodeRaw: (fd: number, cacheDir: string, operation?: number, needDisplay?: boolean, needLinear?: boolean) => RawFrame`
 - `predecodeRaw: (fd: number, cacheDir: string, operation?: number, fastMode?: boolean) => boolean`
 - `renderLinear: typeof render`
 - `renderRaw: (resources: string, fd: number, params: string, cacheDir: string, operation?: number,…)`

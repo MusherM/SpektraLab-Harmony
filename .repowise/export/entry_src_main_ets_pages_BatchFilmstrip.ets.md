@@ -6,7 +6,7 @@
 
 `BatchFilmstrip.ets` 定义了 `BatchFilmstrip`。 该文件 被 `entry/src/main/ets/pages/Index.ets` 导入。
 
-该文件 导入了 `entry/src/main/ets/common/BatchRules.ets` 和 `entry/src/main/ets/common/EditorTheme.ets`。 该文件 属于 发布记录与应用 层。
+该文件 导入了 `entry/src/main/ets/common/BatchRules.ets` 和 `entry/src/main/ets/common/EditorTheme.ets`。 该文件 属于 版本发布资料 层。
 
 ## 公共 API
 
@@ -17,6 +17,7 @@
   - `onOpenSyncSheet()`
   - `onResetItem()`
   - `onRemoveItem()`
+  - `onVisibleRangeChange()`
   - `overviewIcon()`
   - `getThumb()`
   - `build()`

@@ -4,7 +4,7 @@
 
 ## 概览
 
-`raw_decode.cpp` 定义了 `decode`, `decode`, `decode_buffer` 和 其余 2 项。 该文件 被 `native/raw_decode.hpp` 导入。
+`raw_decode.cpp` 定义了 `decode`, `decode`, `decode_fd` 和 其余 3 项。 该文件 被 `native/raw_decode.hpp` 导入。
 
 该文件 导入了 `native/raw_decode.hpp`。 该文件 属于 版本发布资料 层。
 
@@ -12,12 +12,25 @@
 
 - `DecodeWorker`
   - `run_path(const std::string& path, const DecodeOptions& options) -> DecodeResult`
+  - `run_fd(int fd, uint64_t file_size, const DecodeOptions& options) -> DecodeResult`
   - `run_buffer(const uint8_t* data, size_t size, const DecodeOptions& options) -> DecodeResult`
   - `def DecodeWorker()`
   - `def ~DecodeWorker()`
+- `FdDatastream`
+  - `get_char() -> int`
+  - `def FdDatastream(int fd, uint64_t fsize)`
+  - `valid() -> int`
+  - `read(void* ptr, size_t elem_size, size_t nmemb) -> int`
+  - `seek(INT64 o, int whence) -> int`
+  - `tell() -> INT64`
+  - `size() -> INT64`
+  - `gets(char* str, int sz) -> char`
+  - `scanf_one(const char* fmt, void* val) -> int`
+  - `eof() -> int`
 - `decode(const std::string& path, std::string* warning) -> spk::io::DecodedRaw`
 - `decode_buffer(…) -> spk::io::DecodedRaw`
 - `decode(const std::string& path, const DecodeOptions& options, std::string* warning) -> spk::io::DecodedRaw`
+- `decode_fd(int fd, uint64_t file_size, const DecodeOptions& options, std::string* warning) -> spk::io::DecodedRaw`
 - `harmony_raw`
 - `ObservingLibRaw`
   - `def ObservingLibRaw()`

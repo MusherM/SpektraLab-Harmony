@@ -115,6 +115,7 @@ export struct BatchContactSheet {
   onSyncToSelected: (selectedIndices: number[]) => void = () => {};
   onRemoveSelected: (selectedIndices: number[]) => void = () => {};
   onExportSelected: (selectedIndices: number[]) => void = () => {};
+  onVisibleRangeChange: (start: number, end: number) => void = () => {};
   @State private selectedIds: string[] = [];
 
   private currentSelectedIndices(): number[] {
@@ -212,6 +213,13 @@ export struct BatchContactSheet {
         }, (item: BatchPhotoState) => item.id)
       }.lanes(this.wide ? 4 : 3, 8).layoutWeight(1).width('100%')
         .padding({ left: 12, right: 12, top: 6, bottom: 12 })
+        .onScrollIndex((start: number, end: number) => {
+          const maxIdx = this.items.length - 1;
+          if (maxIdx < 0) return;
+          const clampedStart = Math.max(0, Math.min(start, maxIdx));
+          const clampedEnd = Math.max(clampedStart, Math.min(end, maxIdx));
+          this.onVisibleRangeChange(clampedStart, clampedEnd);
+        })
 
       Column({ space: 10 }) {
         Row() {

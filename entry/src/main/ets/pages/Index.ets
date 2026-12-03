@@ -61,9 +61,13 @@ import {
   summarizeBatchExport
 } from '../common/BatchRules';
 import {
+  BATCH_HOT_PIN_WINDOW,
+  BATCH_HOT_RAM_CACHE_COUNT,
+  BATCH_PRECOMPUTE_MAX_UNCOMPACTED,
   BATCH_PRECOMPUTE_PHOTO_DECODE_CONCURRENCY,
   BATCH_PRECOMPUTE_POSTPROCESS_CONCURRENCY,
   BATCH_PRECOMPUTE_RAW_DECODE_CONCURRENCY,
+  BATCH_PRECOMPUTE_RAW_MAX_UNCOMPACTED,
   BATCH_PRELOAD_MAX_AHEAD,
   BATCH_STAGE_CACHE_MAX_BYTES,
   BATCH_STAGE_CACHE_MAX_ITEMS,
@@ -71,9 +75,12 @@ import {
   BrowseDirection,
   CachedPhotoKeysSnapshot,
   ExpectedPhotoCacheKeys,
+  FinalCacheLayer,
   LruCacheIndex,
   PhotoCacheReadiness,
   PrecomputeCandidate,
+  PrecomputeOrderContext,
+  VisibleIndexRange,
   computeExpectedCacheKeys,
   directionalNeighborIndices,
   estimatePixelMapBytes,
@@ -81,9 +88,11 @@ import {
   framedCacheKey,
   framingCacheKey,
   geometryCacheKey,
+  isFinalLayerReady,
   planPrecomputeCandidates,
   renderCacheKey,
   resolveBrowseDirection,
+  resolveFinalCacheLayer,
   tonedCacheKey
 } from '../common/BatchCacheRules';
 import {
@@ -128,16 +137,22 @@ interface MaterialPage {
   border?: FrameBorder;
 }
 
+interface DecodedPixelMapFrame {
+  pixelMap: image.PixelMap;
+  width: number;
+  height: number;
+}
+
 interface CachedPhotoEntry {
   id: string;
   uri: string;
-  input: ArrayBuffer;
+  input?: ArrayBuffer;
   linear: boolean;
   widthPx: number;
   heightPx: number;
   rawRotation: number;
   warning: string;
-  original: image.PixelMap;
+  original?: image.PixelMap;
   croppedOriginal?: image.PixelMap;
   croppedOriginalKey: string;
   preview?: image.PixelMap;
@@ -150,7 +165,34 @@ interface CachedPhotoEntry {
   croppedTonedKey: string;
   framed?: image.PixelMap;
   framedKey: string;
+  compacted: boolean;
   estimatedBytes: number;
+}
+
+interface DiskCachedPhotoEntry {
+  id: string;
+  uri: string;
+  linear: boolean;
+  widthPx: number;
+  heightPx: number;
+  rawRotation: number;
+  warning: string;
+  finalLayer: FinalCacheLayer;
+  croppedOriginalKey: string;
+  previewKey: string;
+  croppedPreviewKey: string;
+  tonedFullKey: string;
+  croppedTonedKey: string;
+  framedKey: string;
+  filePath: string;
+  fileBytes: number;
+}
+
+interface HydrationNeed {
+  needInput?: boolean;
+  needOriginal?: boolean;
+  needPreview?: boolean;
+  needTone?: boolean;
 }
 
 @Component
@@ -259,8 +301,8 @@ function frameExport(photo: image.PixelMap, border: FrameBorder, overlay: image.
 function clearNativeResources(releaseEngine: boolean): void { nativeEngine.clearResources(releaseEngine); }
 
 @Concurrent
-function decodeRaw(fd: number, cacheDir: string, operation: number): RawFrame {
-  return nativeEngine.decodeRaw(fd, cacheDir, operation);
+function decodeRaw(fd: number, cacheDir: string, operation: number, needDisplay?: boolean, needLinear?: boolean): RawFrame {
+  return nativeEngine.decodeRaw(fd, cacheDir, operation, needDisplay !== false, needLinear !== false);
 }
 
 @Concurrent
@@ -340,10 +382,39 @@ struct Index {
   private predecodeTimer: number = -1;
   private predecodeOperation: number = 0;
   private predecodeRevision: number = 0;
+  @State private creditsTransition: boolean = false;
+  private creditsTransitionTimer: number = -1;
+
+  pageTransition() {
+    if (this.creditsTransition) {
+      PageTransitionExit({ type: RouteType.Push, duration: 280, curve: Curve.EaseOut })
+        .translate({ x: 0, y: 0 })
+        .scale({ x: 1, y: 1 })
+        .opacity(1);
+      PageTransitionEnter({ type: RouteType.Pop, duration: 420, curve: Curve.EaseInOut })
+        .translate({ x: 0, y: 0 })
+        .scale({ x: 1, y: 1 })
+        .opacity(1);
+    }
+  }
+
+  private clearCreditsTransitionTimer(): void {
+    if (this.creditsTransitionTimer !== -1) {
+      clearTimeout(this.creditsTransitionTimer);
+      this.creditsTransitionTimer = -1;
+    }
+  }
 
   aboutToAppear(): void { this.editorActive = true; this.prepare(); }
 
   onPageShow(): void {
+    if (this.creditsTransition) {
+      this.clearCreditsTransitionTimer();
+      this.creditsTransitionTimer = setTimeout(() => {
+        this.creditsTransitionTimer = -1;
+        this.creditsTransition = false;
+      }, 480);
+    }
     if (this.editorActive && this.linear && this.sourceUri && !this.importing && !this.exportAttempt &&
       !this.exportModalOpen) {
       this.scheduleRawPredecode(200);
@@ -357,9 +428,11 @@ struct Index {
 
   aboutToDisappear(): void {
     this.editorActive = false;
+    this.clearCreditsTransitionTimer();
     this.cancelReviewPrompt();
     this.cancelWordmarkHold();
     this.cancelRawPredecode();
+    this.cancelActiveHydration();
     this.stopImport();
     this.importRevision++;
     this.stopPreview(false);
@@ -391,7 +464,9 @@ struct Index {
 
   private scheduleRawPredecode(delayMs: number = 350): void {
     this.cancelRawPredecode();
-    if (!this.editorActive || !this.linear || !this.sourceUri || this.importing || this.exportAttempt) return;
+    // Skip speculative full-res RAW pre-decode in multi-photo batch mode to keep peak RAM < 300 MB;
+    // full-res RAW will still be decoded on demand during export.
+    if (!this.editorActive || !this.linear || !this.sourceUri || this.importing || this.exportAttempt || this.isBatch()) return;
     const revision = this.predecodeRevision;
     const uri = this.sourceUri;
     const quality = normalizeExportQuality(this.exportQuality);
@@ -576,11 +651,29 @@ struct Index {
     return this.paramsFor(film, paper, linear, this.values);
   }
 
+  private hasPendingBatchPrecompute(): boolean {
+    if (this.batchItems.length <= 1) return false;
+    for (const item of this.batchItems) {
+      if (item.id === this.stagePhotoId || item.failedLoad) continue;
+      const expected = this.expectedKeysForItem(item);
+      const cached = this.photoCache.get(item.id);
+      if (cached && isFinalLayerReady(item, this.snapshotForCachedEntry(cached), expected)) continue;
+      const disk = this.diskPreviewCache.get(item.id);
+      if (disk && isFinalLayerReady(item, this.snapshotForDiskEntry(disk), expected)) continue;
+      return true;
+    }
+    return false;
+  }
+
   private async pixels(input: ArrayBuffer, w: number, h: number, linear: boolean,
     film: string, paper: string, operation: number): Promise<image.PixelMap> {
     const pixels = input.slice(0);
+    const noTone: number[] = [];
+    const transientOneshot = this.hasPendingBatchPrecompute();
+    if (transientOneshot) this.batchGpuPoolDirty = true;
     const task = new taskpool.Task(renderPixels, this.assets, pixels, w, h,
-      this.params(film, paper, linear), linear, this.rawRotation, fullPhoto(), operation, true);
+      this.params(film, paper, linear), linear, this.rawRotation, fullPhoto(), operation, true,
+      noTone, transientOneshot);
     task.setTransferList([pixels]);
     return await taskpool.execute(task) as image.PixelMap;
   }
@@ -599,6 +692,36 @@ struct Index {
     if (o === 6 || o === 7) await map.rotate(90);
   }
 
+  private async readPhotoPixelMapOnly(fd: number, cancelled: () => boolean): Promise<DecodedPixelMapFrame> {
+    const source = image.createImageSource(fd);
+    try {
+      const info = await source.getImageInfo();
+      if (cancelled()) throw new Error('Photo decode cancelled');
+      const scale = Math.min(1, 1600 / Math.max(info.size.width, info.size.height));
+      const size: image.Size = { width: Math.max(1, Math.round(info.size.width * scale)),
+        height: Math.max(1, Math.round(info.size.height * scale)) };
+      const map = await source.createPixelMap({ desiredSize: size, editable: true,
+        desiredPixelFormat: image.PixelMapFormat.RGBA_8888,
+        desiredDynamicRange: image.DecodingDynamicRange.SDR });
+      try {
+        if (cancelled()) throw new Error('Photo decode cancelled');
+        let alreadySrgb = false;
+        try {
+          alreadySrgb = map.getColorSpace().getColorSpaceName() === colorSpaceManager.ColorSpace.SRGB;
+        } catch (_) {}
+        if (!alreadySrgb) {
+          await map.applyColorSpace(colorSpaceManager.create(colorSpaceManager.ColorSpace.SRGB));
+        }
+        await this.applyExifOrientation(source, map, cancelled);
+        const decoded = await map.getImageInfo();
+        return { pixelMap: map, width: decoded.size.width, height: decoded.size.height };
+      } catch (err) {
+        await map.release();
+        throw err instanceof Error ? err : new Error(String(err));
+      }
+    } finally { await source.release(); }
+  }
+
   private async readPhoto(fd: number, preview: boolean, cancelled: () => boolean): Promise<RawFrame> {
     const source = image.createImageSource(fd);
     try {
@@ -612,8 +735,15 @@ struct Index {
         desiredDynamicRange: image.DecodingDynamicRange.SDR });
       try {
         if (cancelled()) throw new Error('Photo decode cancelled');
-        // Convert pixels before discarding the source's ICC/color-space metadata.
-        await map.applyColorSpace(colorSpaceManager.create(colorSpaceManager.ColorSpace.SRGB));
+        // Convert pixels before discarding the source's ICC/color-space metadata; skip
+        // redundant DMA colorspace copy when the decoded PixelMap is already sRGB.
+        let alreadySrgb = false;
+        try {
+          alreadySrgb = map.getColorSpace().getColorSpaceName() === colorSpaceManager.ColorSpace.SRGB;
+        } catch (_) {}
+        if (!alreadySrgb) {
+          await map.applyColorSpace(colorSpaceManager.create(colorSpaceManager.ColorSpace.SRGB));
+        }
         await this.applyExifOrientation(source, map, cancelled);
         const decoded = await map.getImageInfo();
         const actual = decoded.size;
@@ -712,6 +842,11 @@ struct Index {
   private readonly photoCacheLru: LruCacheIndex = new LruCacheIndex(
     BATCH_STAGE_CACHE_MAX_ITEMS, BATCH_STAGE_CACHE_MAX_BYTES
   );
+  private readonly diskPreviewCache: Map<string, DiskCachedPhotoEntry> = new Map<string, DiskCachedPhotoEntry>();
+  private readonly diskSpillInFlight: Set<string> = new Set<string>();
+  private readonly deferredSpillReleases: Set<CachedPhotoEntry> = new Set<CachedPhotoEntry>();
+  private diskCacheDirReady: boolean = false;
+  private diskCacheSeq: number = 0;
   private readonly borderOverlayCache: Map<string, image.PixelMap> = new Map<string, image.PixelMap>();
   private readonly borderOverlayLru: LruCacheIndex = new LruCacheIndex(
     BORDER_OVERLAY_CACHE_MAX_ITEMS, 64 * 1024 * 1024
@@ -719,6 +854,8 @@ struct Index {
   private previousActiveIndex: number = -1;
   private browseDirection: BrowseDirection = 0;
   private recentPhotoId: string = '';
+  private filmstripVisibleRange?: VisibleIndexRange;
+  private overviewVisibleRange?: VisibleIndexRange;
   private readonly decodeInFlight: Map<string, Promise<boolean>> = new Map<string, Promise<boolean>>();
   private readonly decodeOperations: Map<string, number> = new Map<string, number>();
   private decodePhotoActive: number = 0;
@@ -726,16 +863,36 @@ struct Index {
   private renderPrecomputeActiveId: string = '';
   private renderPrecomputeTargetKey: string = '';
   private renderPrecomputeOperation: number = 0;
+  private batchGpuPoolDirty: boolean = false;
   private renderPrecomputePromise?: Promise<boolean>;
   private readonly postProcessInFlight: Set<string> = new Set<string>();
   private preloadGen: number = 0;
   private preloadTimer: number = -1;
   private preloadPumpQueuedGen: number = -1;
+  private activeHydrationGen: number = 0;
+  private activeHydrationPhotoId: string = '';
+  private activeHydrationTimer: number = -1;
+  private activeHydrationBaseOp: number = 0;
+  private activeHydrationDerivedOp: number = 0;
+  private activeHydrationBasePromise?: Promise<boolean>;
+  private activeHydrationDerivedPromise?: Promise<boolean>;
   private transientMessageTimer: number = -1;
 
   private isBatch(): boolean { return this.batchItems.length > 1; }
   private activeItem(): BatchPhotoState | undefined { return this.batchItems[this.activeIndex]; }
   private bumpBatch(): void { this.batchRevision++; }
+  private hasStagePhoto(): boolean {
+    return !!(this.original || this.croppedOriginal || this.preview || this.croppedPreview ||
+      this.tonedFull || this.croppedToned || this.framed);
+  }
+
+  private extractRgbaBuffer(source: image.PixelMap): ArrayBuffer {
+    const info = source.getImageInfoSync();
+    const rgba = new ArrayBuffer(info.size.width * info.size.height * 4);
+    source.readPixelsToBufferSync(rgba);
+    straightPhotoPixels(rgba, info.alphaType === image.AlphaType.PREMUL);
+    return rgba;
+  }
 
   private clearTransientMessageTimer(): void {
     if (this.transientMessageTimer !== -1) {
@@ -774,7 +931,7 @@ struct Index {
   }
 
   private estimateEntryBytes(entry: CachedPhotoEntry): number {
-    return entry.input.byteLength +
+    return (entry.input ? entry.input.byteLength : 0) +
       this.pixelMapBytes(entry.original, entry.widthPx, entry.heightPx) +
       this.pixelMapBytes(entry.croppedOriginal, entry.widthPx, entry.heightPx) +
       this.pixelMapBytes(entry.preview, entry.widthPx, entry.heightPx) +
@@ -791,23 +948,427 @@ struct Index {
     entry.croppedPreview?.release();
     entry.preview?.release();
     entry.croppedOriginal?.release();
-    entry.original.release();
+    entry.original?.release();
+    entry.input = undefined;
+  }
+
+  private hasAnyCachedPixelMap(entry: CachedPhotoEntry): boolean {
+    return !!(entry.original || entry.croppedOriginal || entry.preview || entry.croppedPreview ||
+      entry.tonedFull || entry.croppedToned || entry.framed);
+  }
+
+  private compactCachedEntry(entry: CachedPhotoEntry, item: BatchPhotoState): boolean {
+    const expected = this.expectedKeysForItem(item);
+    const snapshot = this.snapshotForCachedEntry(entry);
+    if (!isFinalLayerReady(item, snapshot, expected)) return false;
+
+    const finalLayer = resolveFinalCacheLayer(expected);
+    entry.input = undefined;
+    if (finalLayer !== 'original' && entry.original) {
+      entry.original.release();
+      entry.original = undefined;
+    }
+    if (finalLayer !== 'croppedOriginal' && entry.croppedOriginal) {
+      entry.croppedOriginal.release();
+      entry.croppedOriginal = undefined;
+      entry.croppedOriginalKey = '';
+    }
+    if (finalLayer !== 'preview' && entry.preview) {
+      entry.preview.release();
+      entry.preview = undefined;
+      entry.previewKey = '';
+    }
+    if (finalLayer !== 'croppedPreview' && entry.croppedPreview) {
+      entry.croppedPreview.release();
+      entry.croppedPreview = undefined;
+      entry.croppedPreviewKey = '';
+    }
+    if (finalLayer !== 'tonedFull' && entry.tonedFull) {
+      entry.tonedFull.release();
+      entry.tonedFull = undefined;
+      entry.tonedFullKey = '';
+    }
+    if (finalLayer !== 'croppedToned' && entry.croppedToned) {
+      entry.croppedToned.release();
+      entry.croppedToned = undefined;
+      entry.croppedTonedKey = '';
+    }
+    if (finalLayer !== 'framed' && entry.framed) {
+      entry.framed.release();
+      entry.framed = undefined;
+      entry.framedKey = '';
+    }
+    entry.compacted = true;
+    entry.estimatedBytes = this.estimateEntryBytes(entry);
+    return true;
+  }
+
+  private countUncompactedPipelineEntries(): number {
+    let count = this.decodeInFlight.size;
+    this.photoCache.forEach((entry: CachedPhotoEntry) => {
+      if (!entry.compacted) count++;
+    });
+    return count;
+  }
+
+  private currentPrecomputeOrderContext(): PrecomputeOrderContext {
+    return this.overviewOpen
+      ? { mode: 'overview', visibleRange: this.overviewVisibleRange }
+      : { mode: 'editor', visibleRange: this.filmstripVisibleRange };
+  }
+
+  private updateFilmstripVisibleRange(start: number, end: number): void {
+    if (this.filmstripVisibleRange &&
+      this.filmstripVisibleRange.start === start &&
+      this.filmstripVisibleRange.end === end) {
+      return;
+    }
+    this.filmstripVisibleRange = { start, end };
+    if (this.editorActive && this.isBatch() && !this.overviewOpen && this.preloadTimer === -1) {
+      this.queueBatchPrecomputePump(this.preloadGen);
+    }
+  }
+
+  private updateOverviewVisibleRange(start: number, end: number): void {
+    if (this.overviewVisibleRange &&
+      this.overviewVisibleRange.start === start &&
+      this.overviewVisibleRange.end === end) {
+      return;
+    }
+    this.overviewVisibleRange = { start, end };
+    if (this.editorActive && this.isBatch() && this.overviewOpen && this.preloadTimer === -1) {
+      this.queueBatchPrecomputePump(this.preloadGen);
+    }
+  }
+
+  private setOverviewOpen(open: boolean): void {
+    if (this.overviewOpen === open) return;
+    this.overviewOpen = open;
+    this.overviewVisibleRange = undefined;
+    if (this.editorActive && this.isBatch() && this.preloadTimer === -1) {
+      this.queueBatchPrecomputePump(this.preloadGen);
+    }
+  }
+
+  private releaseOrDeferCachedEntry(id: string, entry: CachedPhotoEntry): void {
+    if (this.diskSpillInFlight.has(id)) {
+      this.deferredSpillReleases.add(entry);
+      return;
+    }
+    this.releaseCachedEntry(entry);
+  }
+
+  private diskPreviewCacheDir(): string {
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    return ctx.cacheDir + '/batch-preview-cache';
+  }
+
+  private ensureDiskPreviewCacheDir(): string {
+    const dir = this.diskPreviewCacheDir();
+    if (!this.diskCacheDirReady) {
+      try {
+        fs.mkdirSync(dir, true);
+      } catch (_) {}
+      this.diskCacheDirReady = true;
+    }
+    return dir;
+  }
+
+  private unlinkQuiet(path: string): void {
+    if (!path) return;
+    try {
+      fs.unlinkSync(path);
+    } catch (_) {}
+  }
+
+  private removeDiskCacheEntry(id: string): void {
+    const disk = this.diskPreviewCache.get(id);
+    if (!disk) return;
+    this.diskPreviewCache.delete(id);
+    this.unlinkQuiet(disk.filePath);
+  }
+
+  private clearDiskPreviewCacheFiles(): void {
+    this.diskPreviewCache.forEach((disk: DiskCachedPhotoEntry) => {
+      this.unlinkQuiet(disk.filePath);
+    });
+    this.diskPreviewCache.clear();
+    try {
+      const dir = this.diskPreviewCacheDir();
+      const names = fs.listFileSync(dir);
+      for (const name of names) {
+        this.unlinkQuiet(dir + '/' + name);
+      }
+    } catch (_) {}
+  }
+
+  private snapshotForDiskEntry(disk: DiskCachedPhotoEntry): CachedPhotoKeysSnapshot {
+    return {
+      hasInput: false,
+      hasOriginal: disk.finalLayer === 'original',
+      croppedOriginalKey: disk.finalLayer === 'croppedOriginal' ? disk.croppedOriginalKey : '',
+      hasPreview: disk.finalLayer === 'preview',
+      previewKey: disk.finalLayer === 'preview' ? disk.previewKey : '',
+      croppedPreviewKey: disk.finalLayer === 'croppedPreview' ? disk.croppedPreviewKey : '',
+      hasTonedFull: disk.finalLayer === 'tonedFull',
+      tonedFullKey: disk.finalLayer === 'tonedFull' ? disk.tonedFullKey : '',
+      croppedTonedKey: disk.finalLayer === 'croppedToned' ? disk.croppedTonedKey : '',
+      hasFramed: disk.finalLayer === 'framed',
+      framedKey: disk.finalLayer === 'framed' ? disk.framedKey : ''
+    };
+  }
+
+  private extractFinalPixelMap(entry: CachedPhotoEntry, layer: FinalCacheLayer): image.PixelMap | undefined {
+    switch (layer) {
+      case 'framed':
+        return entry.framed;
+      case 'croppedToned':
+        return entry.croppedToned;
+      case 'tonedFull':
+        return entry.tonedFull;
+      case 'croppedPreview':
+        return entry.croppedPreview;
+      case 'preview':
+        return entry.preview;
+      case 'croppedOriginal':
+        return entry.croppedOriginal;
+      case 'original':
+        return entry.original;
+    }
+  }
+
+  private getHotRamNeighborIds(): Set<string> {
+    const hot = new Set<string>();
+    if (this.batchItems.length <= 1) return hot;
+    const neighbors = directionalNeighborIndices(
+      this.batchItems.length,
+      this.activeIndex,
+      this.browseDirection,
+      BATCH_HOT_RAM_CACHE_COUNT,
+      (index: number): boolean => this.batchItems[index].failedLoad,
+      this.currentPrecomputeOrderContext()
+    );
+    for (const idx of neighbors) {
+      const neighbor = this.batchItems[idx];
+      if (neighbor) hot.add(neighbor.id);
+    }
+    return hot;
+  }
+
+  private async spillEntryToDisk(entry: CachedPhotoEntry, item: BatchPhotoState, gen: number): Promise<boolean> {
+    const targetId = item.id;
+    if (!entry.compacted || this.diskSpillInFlight.has(targetId) || this.stagePhotoId === targetId) return false;
+    const expected = this.expectedKeysForItem(item);
+    const snapshot = this.snapshotForCachedEntry(entry);
+    if (!isFinalLayerReady(item, snapshot, expected)) return false;
+
+    // Fast path: if an identical disk cache file already exists, simply release the RAM PixelMap.
+    const existingDisk = this.diskPreviewCache.get(targetId);
+    if (existingDisk && isFinalLayerReady(item, this.snapshotForDiskEntry(existingDisk), expected)) {
+      if (this.photoCache.get(targetId) === entry) {
+        this.photoCache.delete(targetId);
+        this.photoCacheLru.remove(targetId);
+        this.releaseCachedEntry(entry);
+      }
+      return true;
+    }
+
+    const finalLayer = resolveFinalCacheLayer(expected);
+    const pixelMap = this.extractFinalPixelMap(entry, finalLayer);
+    if (!pixelMap) return false;
+
+    const dir = this.ensureDiskPreviewCacheDir();
+    const filePath = dir + '/' + targetId + '-' + (++this.diskCacheSeq) + '.jpg';
+    const started = Date.now();
+    this.diskSpillInFlight.add(targetId);
+    let file: fs.File | undefined;
+    let packer: image.ImagePacker | undefined;
+    let packed = false;
+    let fileBytes = 0;
+    try {
+      packer = image.createImagePacker();
+      file = fs.openSync(filePath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.READ_WRITE);
+      await packer.packToFile(pixelMap, file.fd, { format: 'image/jpeg', quality: 92 });
+      try {
+        fileBytes = fs.statSync(file.fd).size;
+      } catch (_) {}
+      packed = true;
+    } catch (_) {
+      packed = false;
+    } finally {
+      try { if (packer) await packer.release(); } catch (_) {}
+      try { if (file) fs.closeSync(file); } catch (_) {}
+      this.diskSpillInFlight.delete(targetId);
+      if (this.deferredSpillReleases.has(entry)) {
+        this.deferredSpillReleases.delete(entry);
+        this.releaseCachedEntry(entry);
+        if (packed) this.unlinkQuiet(filePath);
+        if (gen === this.preloadGen) this.queueBatchPrecomputePump(gen);
+        return false;
+      }
+    }
+
+    if (!packed) {
+      this.unlinkQuiet(filePath);
+      if (gen === this.preloadGen) this.queueBatchPrecomputePump(gen);
+      return false;
+    }
+
+    const liveItem = this.batchItems.find((e: BatchPhotoState) => e.id === targetId);
+    const stillValid = this.editorActive && !!liveItem &&
+      isFinalLayerReady(liveItem, this.snapshotForCachedEntry(entry), this.expectedKeysForItem(liveItem));
+    if (!stillValid) {
+      this.unlinkQuiet(filePath);
+      if (gen === this.preloadGen) this.queueBatchPrecomputePump(gen);
+      return false;
+    }
+
+    const prevDisk = this.diskPreviewCache.get(targetId);
+    if (prevDisk && prevDisk.filePath !== filePath) {
+      this.unlinkQuiet(prevDisk.filePath);
+    }
+    this.diskPreviewCache.set(targetId, {
+      id: entry.id,
+      uri: entry.uri,
+      linear: entry.linear,
+      widthPx: entry.widthPx,
+      heightPx: entry.heightPx,
+      rawRotation: entry.rawRotation,
+      warning: entry.warning,
+      finalLayer,
+      croppedOriginalKey: entry.croppedOriginalKey,
+      previewKey: entry.previewKey,
+      croppedPreviewKey: entry.croppedPreviewKey,
+      tonedFullKey: entry.tonedFullKey,
+      croppedTonedKey: entry.croppedTonedKey,
+      framedKey: entry.framedKey,
+      filePath,
+      fileBytes
+    });
+
+    const hotIds = this.getHotRamNeighborIds();
+    if (this.photoCache.get(targetId) === entry && !hotIds.has(targetId) && this.stagePhotoId !== targetId) {
+      this.photoCache.delete(targetId);
+      this.photoCacheLru.remove(targetId);
+      this.releaseCachedEntry(entry);
+    }
+    AppLog.record('precompute spill id=' + targetId + ' layer=' + finalLayer +
+      ' kb=' + Math.round(fileBytes / 1024) + ' ramItems=' + this.photoCache.size +
+      ' diskItems=' + this.diskPreviewCache.size + ' ms=' + (Date.now() - started));
+    if (gen === this.preloadGen) this.queueBatchPrecomputePump(gen);
+    return true;
+  }
+
+  private spillColdEntriesToDisk(gen: number): boolean {
+    const hotIds = this.getHotRamNeighborIds();
+    let startedSpill = false;
+    const coldIds: string[] = [];
+    this.photoCache.forEach((entry: CachedPhotoEntry, id: string) => {
+      if (id === this.stagePhotoId || hotIds.has(id) || this.diskSpillInFlight.has(id)) return;
+      if (entry.compacted) coldIds.push(id);
+    });
+    for (const id of coldIds) {
+      const entry = this.photoCache.get(id);
+      const item = this.batchItems.find((e: BatchPhotoState) => e.id === id);
+      if (!entry || !item) continue;
+      const expected = this.expectedKeysForItem(item);
+      if (!isFinalLayerReady(item, this.snapshotForCachedEntry(entry), expected)) continue;
+      // If identical disk entry already exists, drop RAM synchronously; otherwise spill async (1 at a time).
+      const existingDisk = this.diskPreviewCache.get(id);
+      if (existingDisk && isFinalLayerReady(item, this.snapshotForDiskEntry(existingDisk), expected)) {
+        this.photoCache.delete(id);
+        this.photoCacheLru.remove(id);
+        this.releaseCachedEntry(entry);
+        continue;
+      }
+      if (!startedSpill && this.diskSpillInFlight.size === 0) {
+        startedSpill = true;
+        void this.spillEntryToDisk(entry, item, gen);
+      }
+    }
+    return startedSpill;
+  }
+
+  private async loadDiskCachedEntry(disk: DiskCachedPhotoEntry): Promise<CachedPhotoEntry | undefined> {
+    let file: fs.File | undefined;
+    let source: image.ImageSource | undefined;
+    try {
+      file = fs.openSync(disk.filePath, fs.OpenMode.READ_ONLY);
+      source = image.createImageSource(file.fd);
+      const pixelMap = await source.createPixelMap({
+        desiredPixelFormat: image.PixelMapFormat.RGBA_8888
+      });
+      const entry: CachedPhotoEntry = {
+        id: disk.id,
+        uri: disk.uri,
+        linear: disk.linear,
+        widthPx: disk.widthPx,
+        heightPx: disk.heightPx,
+        rawRotation: disk.rawRotation,
+        warning: disk.warning,
+        croppedOriginalKey: '',
+        previewKey: '',
+        croppedPreviewKey: '',
+        tonedFullKey: '',
+        croppedTonedKey: '',
+        framedKey: '',
+        compacted: true,
+        estimatedBytes: 0
+      };
+      switch (disk.finalLayer) {
+        case 'framed':
+          entry.framed = pixelMap;
+          entry.framedKey = disk.framedKey;
+          break;
+        case 'croppedToned':
+          entry.croppedToned = pixelMap;
+          entry.croppedTonedKey = disk.croppedTonedKey;
+          break;
+        case 'tonedFull':
+          entry.tonedFull = pixelMap;
+          entry.tonedFullKey = disk.tonedFullKey;
+          break;
+        case 'croppedPreview':
+          entry.croppedPreview = pixelMap;
+          entry.croppedPreviewKey = disk.croppedPreviewKey;
+          break;
+        case 'preview':
+          entry.preview = pixelMap;
+          entry.previewKey = disk.previewKey;
+          break;
+        case 'croppedOriginal':
+          entry.croppedOriginal = pixelMap;
+          entry.croppedOriginalKey = disk.croppedOriginalKey;
+          break;
+        case 'original':
+          entry.original = pixelMap;
+          break;
+      }
+      entry.estimatedBytes = this.estimateEntryBytes(entry);
+      return entry;
+    } catch (_) {
+      return undefined;
+    } finally {
+      try { if (source) await source.release(); } catch (_) {}
+      try { if (file) fs.closeSync(file); } catch (_) {}
+    }
   }
 
   private buildProtectedCachePins(extraPinId?: string, includeWindow: boolean = false): Set<string> {
     const pins = new Set<string>();
     if (this.stagePhotoId) pins.add(this.stagePhotoId);
-    if (this.recentPhotoId) pins.add(this.recentPhotoId);
     if (extraPinId) pins.add(extraPinId);
     if (this.renderPrecomputeActiveId) pins.add(this.renderPrecomputeActiveId);
     this.postProcessInFlight.forEach((id: string) => pins.add(id));
+    this.diskSpillInFlight.forEach((id: string) => pins.add(id));
     if (includeWindow && this.batchItems.length > 1) {
       const neighbors = directionalNeighborIndices(
         this.batchItems.length,
         this.activeIndex,
         this.browseDirection,
-        BATCH_PRELOAD_MAX_AHEAD,
-        (index: number): boolean => this.batchItems[index].failedLoad
+        BATCH_HOT_PIN_WINDOW,
+        (index: number): boolean => this.batchItems[index].failedLoad,
+        this.currentPrecomputeOrderContext()
       );
       for (const idx of neighbors) {
         const neighbor = this.batchItems[idx];
@@ -818,53 +1379,77 @@ struct Index {
   }
 
   private evictPhotoCacheIfNeeded(pinnedId?: string): void {
-    const pins = this.buildProtectedCachePins(pinnedId, false);
+    const pins = this.buildProtectedCachePins(pinnedId, true);
     const victims = this.photoCacheLru.evictableIdsWithPins(pins);
     for (const id of victims) {
       this.photoCacheLru.remove(id);
       const victim = this.photoCache.get(id);
       if (victim) {
         this.photoCache.delete(id);
-        this.releaseCachedEntry(victim);
+        this.releaseOrDeferCachedEntry(id, victim);
       }
     }
   }
 
-  private canAdmitPrecomputeDecode(targetId: string): boolean {
-    if (this.photoCache.has(targetId)) return true;
-    const softByteLimit = Math.floor(BATCH_STAGE_CACHE_MAX_BYTES * 0.85);
-    if (this.photoCacheLru.size() < BATCH_STAGE_CACHE_MAX_ITEMS - 1 &&
-      this.photoCacheLru.totalBytes() < softByteLimit) {
+  private canAdmitPrecomputeDecode(targetId: string, isRawSlot: boolean): boolean {
+    const maxUncompacted = isRawSlot ? BATCH_PRECOMPUTE_RAW_MAX_UNCOMPACTED : BATCH_PRECOMPUTE_MAX_UNCOMPACTED;
+    if (this.countUncompactedPipelineEntries() >= maxUncompacted) return false;
+    const existing = this.photoCache.get(targetId);
+    if (existing && existing.input && existing.original) return true;
+    const estimatedNextBytes = isRawSlot ? 32 * 1024 * 1024 : 16 * 1024 * 1024;
+    const extraItems = existing ? 0 : 1;
+    const softByteLimit = Math.floor(BATCH_STAGE_CACHE_MAX_BYTES * 0.9);
+    if (this.photoCacheLru.size() + extraItems <= BATCH_STAGE_CACHE_MAX_ITEMS &&
+      this.photoCacheLru.totalBytes() + estimatedNextBytes <= softByteLimit) {
       return true;
     }
-    const estimatedNextBytes = 16 * 1024 * 1024;
     const protectedPins = this.buildProtectedCachePins(targetId, true);
-    const victims = this.photoCacheLru.evictableIdsWithPins(protectedPins, 1, estimatedNextBytes);
+    const victims = this.photoCacheLru.evictableIdsWithPins(protectedPins, extraItems, estimatedNextBytes);
     for (const id of victims) {
       this.photoCacheLru.remove(id);
       const victim = this.photoCache.get(id);
       if (victim) {
         this.photoCache.delete(id);
-        this.releaseCachedEntry(victim);
+        this.releaseOrDeferCachedEntry(id, victim);
       }
     }
-    return this.photoCacheLru.size() < BATCH_STAGE_CACHE_MAX_ITEMS - 1 &&
+    return this.photoCacheLru.size() + extraItems <= BATCH_STAGE_CACHE_MAX_ITEMS &&
       this.photoCacheLru.totalBytes() + estimatedNextBytes <= BATCH_STAGE_CACHE_MAX_BYTES;
   }
 
   private removePhotoCacheEntry(id: string): void {
+    this.removeDiskCacheEntry(id);
     this.photoCacheLru.remove(id);
     const entry = this.photoCache.get(id);
     if (entry) {
       this.photoCache.delete(id);
-      this.releaseCachedEntry(entry);
+      this.releaseOrDeferCachedEntry(id, entry);
     }
   }
 
   private invalidateCachedDerived(id: string, dropPreview: boolean, dropFramed: boolean,
     dropCrop: boolean = false, dropTone: boolean = false): void {
+    const disk = this.diskPreviewCache.get(id);
+    if (disk) {
+      const invalidateDisk =
+        (disk.finalLayer === 'framed' && (dropFramed || dropPreview || dropCrop || dropTone)) ||
+        (disk.finalLayer === 'croppedToned' && (dropCrop || dropTone || dropPreview)) ||
+        (disk.finalLayer === 'tonedFull' && (dropTone || dropPreview)) ||
+        (disk.finalLayer === 'croppedPreview' && (dropCrop || dropPreview)) ||
+        (disk.finalLayer === 'preview' && dropPreview) ||
+        (disk.finalLayer === 'croppedOriginal' && dropCrop);
+      if (invalidateDisk) {
+        this.removeDiskCacheEntry(id);
+      }
+    }
     const entry = this.photoCache.get(id);
     if (!entry) return;
+    if (this.diskSpillInFlight.has(id)) {
+      this.photoCacheLru.remove(id);
+      this.photoCache.delete(id);
+      this.deferredSpillReleases.add(entry);
+      return;
+    }
     if (dropCrop) {
       entry.croppedOriginal?.release();
       entry.croppedOriginal = undefined;
@@ -897,13 +1482,30 @@ struct Index {
       entry.framed = undefined;
       entry.framedKey = '';
     }
+    const liveItem = this.batchItems.find((e: BatchPhotoState) => e.id === id);
+    const cannotReuseWithoutRedecode = !entry.input && (
+      !this.hasAnyCachedPixelMap(entry) ||
+      !liveItem ||
+      !evaluatePhotoCacheReadiness(
+        liveItem,
+        this.snapshotForCachedEntry(entry),
+        this.expectedKeysForItem(liveItem)
+      ).decoded
+    );
+    if (cannotReuseWithoutRedecode) {
+      this.photoCacheLru.remove(id);
+      this.photoCache.delete(id);
+      this.releaseCachedEntry(entry);
+      return;
+    }
+    entry.compacted = false;
     entry.estimatedBytes = this.estimateEntryBytes(entry);
     this.photoCacheLru.updateBytes(id, entry.estimatedBytes);
   }
 
   private evictAllInactivePhotoCache(): void {
-    this.photoCache.forEach((entry: CachedPhotoEntry) => {
-      this.releaseCachedEntry(entry);
+    this.photoCache.forEach((entry: CachedPhotoEntry, id: string) => {
+      this.releaseOrDeferCachedEntry(id, entry);
     });
     this.photoCache.clear();
     this.photoCacheLru.clear();
@@ -912,6 +1514,7 @@ struct Index {
   private clearAllPhotoCache(): void {
     this.cancelBatchPreload();
     this.evictAllInactivePhotoCache();
+    this.clearDiskPreviewCacheFiles();
   }
 
   private async getOrLoadBorderOverlay(border: FrameBorder): Promise<image.PixelMap | undefined> {
@@ -957,13 +1560,13 @@ struct Index {
   }
 
   private buildCurrentStageEntry(): CachedPhotoEntry | undefined {
-    if (!this.stagePhotoId || !this.original || !this.input) return undefined;
+    if (!this.stagePhotoId || !this.hasStagePhoto()) return undefined;
     const item = this.batchItems.find((entry: BatchPhotoState) => entry.id === this.stagePhotoId);
     if (!item) return undefined;
-    const validPreviewKey = (this.preview && this.goodFilm && this.goodPaper)
+    const validPreviewKey = ((this.preview || this.croppedPreview) && this.goodFilm && this.goodPaper)
       ? renderCacheKey(this.goodFilm, this.goodPaper, this.goodValues)
       : '';
-    const validToneKey = (this.tonedFull && this.stageToneKey) ? this.stageToneKey : '';
+    const validToneKey = ((this.tonedFull || this.croppedToned) && this.stageToneKey) ? this.stageToneKey : '';
     const geomKey = geometryCacheKey(this.geometry);
     const entry: CachedPhotoEntry = {
       id: this.stagePhotoId,
@@ -978,15 +1581,16 @@ struct Index {
       croppedOriginal: this.croppedOriginal,
       croppedOriginalKey: this.croppedOriginal ? geomKey : '',
       preview: validPreviewKey ? this.preview : undefined,
-      previewKey: validPreviewKey,
+      previewKey: validPreviewKey && this.preview ? validPreviewKey : '',
       croppedPreview: validPreviewKey && this.croppedPreview ? this.croppedPreview : undefined,
       croppedPreviewKey: validPreviewKey && this.croppedPreview ? (validPreviewKey + '|' + geomKey) : '',
       tonedFull: validToneKey ? this.tonedFull : undefined,
-      tonedFullKey: validToneKey,
+      tonedFullKey: validToneKey && this.tonedFull ? validToneKey : '',
       croppedToned: validToneKey && this.croppedToned ? this.croppedToned : undefined,
       croppedTonedKey: validToneKey && this.croppedToned ? (validToneKey + '|' + geomKey) : '',
       framed: this.framed,
       framedKey: this.framed ? this.stageFramedKey : '',
+      compacted: !this.input,
       estimatedBytes: 0
     };
     if (!validPreviewKey) {
@@ -1001,12 +1605,304 @@ struct Index {
     return entry;
   }
 
+  private cancelActiveDerivedHydration(): void {
+    if (this.activeHydrationDerivedOp) {
+      nativeEngine.cancelOperation(this.activeHydrationDerivedOp);
+      this.activeHydrationDerivedOp = 0;
+    }
+    this.activeHydrationDerivedPromise = undefined;
+  }
+
+  private cancelActiveHydration(): void {
+    this.activeHydrationGen++;
+    this.activeHydrationPhotoId = '';
+    if (this.activeHydrationTimer !== -1) {
+      clearTimeout(this.activeHydrationTimer);
+      this.activeHydrationTimer = -1;
+    }
+    if (this.activeHydrationBaseOp) {
+      nativeEngine.cancelOperation(this.activeHydrationBaseOp);
+      this.activeHydrationBaseOp = 0;
+    }
+    this.cancelActiveDerivedHydration();
+    this.activeHydrationBasePromise = undefined;
+  }
+
+  private scheduleSilentActiveHydration(delayMs: number = 60): void {
+    if (this.activeHydrationTimer !== -1) {
+      clearTimeout(this.activeHydrationTimer);
+      this.activeHydrationTimer = -1;
+    }
+    const targetId = this.stagePhotoId;
+    if (!targetId || !this.editorActive) return;
+    const gen = this.activeHydrationGen;
+    this.activeHydrationTimer = setTimeout(() => {
+      this.activeHydrationTimer = -1;
+      if (gen !== this.activeHydrationGen || !this.editorActive || this.stagePhotoId !== targetId) return;
+      const needDerived = this.tab === BORDER_TAB || this.tab === ADJUST_TAB;
+      void this.ensureActiveStageHydrated({
+        needInput: true,
+        needOriginal: true,
+        needPreview: needDerived && this.hasMaterials(),
+        needTone: this.tab === BORDER_TAB && hasToneAdjustments(this.tone)
+      }, true);
+    }, delayMs);
+  }
+
+  private async ensureActiveStageHydrated(need: HydrationNeed, silent: boolean = false): Promise<boolean> {
+    const targetId = this.stagePhotoId;
+    const item = this.activeItem();
+    if (!targetId || !item || item.id !== targetId || !this.editorActive) return false;
+    const gen = this.activeHydrationGen;
+    const isAlive = (): boolean => this.editorActive && gen === this.activeHydrationGen && this.stagePhotoId === targetId;
+
+    const wantInput = need.needInput === true || need.needPreview === true;
+    const wantOriginal = need.needOriginal === true || wantInput || need.needTone === true;
+
+    // Fast synchronous recovery of JPG input from existing original PixelMap (zero disk I/O).
+    if (wantInput && !this.input && this.original && !this.linear && this.rawRotation === 0) {
+      try {
+        this.input = this.extractRgbaBuffer(this.original);
+      } catch (_) {}
+    }
+
+    // Phase A: Hydrate input + original (+ croppedOriginal).
+    if ((wantInput && !this.input) || (wantOriginal && !this.original)) {
+      if (this.activeHydrationPhotoId === targetId && this.activeHydrationBasePromise) {
+        await this.activeHydrationBasePromise;
+      } else {
+        this.activeHydrationPhotoId = targetId;
+        const targetUri = item.uri;
+        const knownPhoto = isKnownPhotoFilename(item.name);
+        const knownRaw = isKnownRawFilename(item.name);
+        const cacheDir = (this.getUIContext().getHostContext() as common.UIAbilityContext).cacheDir;
+        const priority = silent ? taskpool.Priority.MEDIUM : taskpool.Priority.HIGH;
+        const started = Date.now();
+        const basePromise = (async (): Promise<boolean> => {
+          let file: fs.File | undefined;
+          let operation = 0;
+          let raw = false;
+          try {
+            file = fs.openSync(targetUri, fs.OpenMode.READ_ONLY);
+            let frame: RawFrame;
+            let rotation = 0;
+            if (knownPhoto) {
+              frame = await this.readPhoto(file.fd, true, () => !isAlive());
+            } else {
+              operation = nativeEngine.beginOperation();
+              this.activeHydrationBaseOp = operation;
+              try {
+                frame = await taskpool.execute(
+                  new taskpool.Task(decodeRaw, file.fd, cacheDir, operation), priority
+                ) as RawFrame;
+                raw = true;
+              } catch (err) {
+                if (!isAlive()) return false;
+                if (knownRaw) return false;
+                frame = await this.readPhoto(file.fd, true, () => !isAlive());
+              }
+            }
+            if (!isAlive()) return false;
+            if (raw && frame.displayPixels) {
+              rotation = await rawPreviewRotation(file.fd, frame.displayPixels, frame.width, frame.height);
+            }
+            if (!isAlive()) return false;
+            const buf = frame.displayPixels ?? frame.pixels;
+            if (raw && !frame.displayPixels) return false;
+            const restoredOriginal = orientedPixelMap(buf, frame.width, frame.height, rotation);
+            if (!isAlive()) {
+              restoredOriginal.release();
+              return false;
+            }
+            let restoredCropped: image.PixelMap | undefined;
+            if (this.hasGeometry() && !this.croppedOriginal) {
+              try {
+                restoredCropped = editedPhoto(restoredOriginal, this.geometry);
+              } catch (_) {
+                restoredCropped = undefined;
+              }
+            }
+            if (!isAlive()) {
+              restoredCropped?.release();
+              restoredOriginal.release();
+              return false;
+            }
+            if (!this.input) this.input = frame.pixels;
+            if (!this.original) {
+              this.original = restoredOriginal;
+            } else {
+              restoredOriginal.release();
+            }
+            if (!this.croppedOriginal && restoredCropped) {
+              this.croppedOriginal = restoredCropped;
+            } else {
+              restoredCropped?.release();
+            }
+            if (!this.baseThumbs.has(targetId) && this.original) {
+              const thumb = this.scaleThumbFromPixelMap(this.original, 200);
+              if (thumb) this.setThumb(this.baseThumbs, targetId, thumb);
+            }
+            if (!this.hasMaterials() && !hasToneAdjustments(this.tone)) {
+              this.borderSourceRevision++;
+            }
+            AppLog.record('hydrate base id=' + targetId + ' raw=' + raw + ' ms=' + (Date.now() - started));
+            return true;
+          } catch (_) {
+            return false;
+          } finally {
+            try { if (file) fs.closeSync(file); } catch (_) {}
+            if (operation) {
+              nativeEngine.endOperation(operation);
+              if (this.activeHydrationBaseOp === operation) this.activeHydrationBaseOp = 0;
+            }
+            if (gen === this.activeHydrationGen && this.activeHydrationPhotoId === targetId) {
+              this.activeHydrationBasePromise = undefined;
+            }
+            if (this.editorActive && this.isBatch() && this.preloadTimer === -1) {
+              this.queueBatchPrecomputePump(this.preloadGen);
+            }
+          }
+        })();
+        this.activeHydrationBasePromise = basePromise;
+        await basePromise;
+      }
+      if (!isAlive()) return false;
+    }
+
+    if (wantOriginal && this.original && this.hasGeometry() && !this.croppedOriginal) {
+      try {
+        this.croppedOriginal = editedPhoto(this.original, this.geometry);
+      } catch (_) {}
+    }
+
+    // Phase B & C: Hydrate preview and/or tonedFull if compacted away.
+    const wantPreview = need.needPreview === true && this.hasMaterials() && !this.preview;
+    const wantTone = need.needTone === true && hasToneAdjustments(this.tone) && !this.tonedFull;
+    if ((wantPreview || wantTone) && this.assets) {
+      if (this.activeHydrationPhotoId === targetId && this.activeHydrationDerivedPromise) {
+        await this.activeHydrationDerivedPromise;
+      } else {
+        this.activeHydrationPhotoId = targetId;
+        const priority = silent ? taskpool.Priority.MEDIUM : taskpool.Priority.HIGH;
+        const derivedPromise = (async (): Promise<boolean> => {
+          let operation = 0;
+          try {
+            if (this.hasMaterials() && !this.preview && this.input && this.assets) {
+              const renderFilm = this.goodFilm || this.film;
+              const renderPaper = this.goodPaper || this.paper;
+              const renderVals = this.goodFilm ? this.goodValues.slice() : this.values.slice();
+              const wantRenderKey = renderCacheKey(renderFilm, renderPaper, renderVals);
+              const inputCopy = this.input.slice(0);
+              const params = this.paramsFor(renderFilm, renderPaper, this.linear, renderVals);
+              operation = nativeEngine.beginOperation();
+              this.activeHydrationDerivedOp = operation;
+              const noTone: number[] = [];
+              const task = new taskpool.Task(
+                renderPixels,
+                this.assets,
+                inputCopy,
+                this.widthPx,
+                this.heightPx,
+                params,
+                this.linear,
+                this.rawRotation,
+                fullPhoto(),
+                operation,
+                true,
+                noTone,
+                false
+              );
+              task.setTransferList([inputCopy]);
+              const nextPreview = await taskpool.execute(task, priority) as image.PixelMap;
+              if (!isAlive() || this.preview || this.rendering) {
+                nextPreview.release();
+                return false;
+              }
+              let nextCroppedPreview: image.PixelMap | undefined;
+              if (this.hasGeometry() && !this.croppedPreview) {
+                try { nextCroppedPreview = editedPhoto(nextPreview, this.geometry); } catch (_) {}
+              }
+              if (!isAlive() || this.preview || this.rendering) {
+                nextCroppedPreview?.release();
+                nextPreview.release();
+                return false;
+              }
+              this.preview = nextPreview;
+              this.stagePreviewKey = wantRenderKey;
+              if (!this.croppedPreview && nextCroppedPreview) {
+                this.croppedPreview = nextCroppedPreview;
+              } else {
+                nextCroppedPreview?.release();
+              }
+              this.borderSourceRevision++;
+            }
+            if (wantTone && hasToneAdjustments(this.tone) && !this.tonedFull) {
+              const toneSource = this.preview ?? this.original;
+              if (toneSource) {
+                const sentTone = this.tone.slice();
+                const baseKey = this.preview && this.stagePreviewKey ? this.stagePreviewKey : 'orig';
+                const nextToned = await this.renderToneOnPixelMap(toneSource, sentTone, priority);
+                if (!isAlive() || this.tonedFull || this.toneRendering) {
+                  nextToned.release();
+                  return false;
+                }
+                let nextCroppedToned: image.PixelMap | undefined;
+                if (this.hasGeometry() && !this.croppedToned) {
+                  try { nextCroppedToned = editedPhoto(nextToned, this.geometry); } catch (_) {}
+                }
+                if (!isAlive() || this.tonedFull || this.toneRendering) {
+                  nextCroppedToned?.release();
+                  nextToned.release();
+                  return false;
+                }
+                this.tonedFull = nextToned;
+                this.stageToneKey = tonedCacheKey(baseKey, toneCacheKey(sentTone));
+                if (!this.croppedToned && nextCroppedToned) {
+                  this.croppedToned = nextCroppedToned;
+                } else {
+                  nextCroppedToned?.release();
+                }
+                this.borderSourceRevision++;
+              }
+            }
+            return true;
+          } catch (_) {
+            return false;
+          } finally {
+            if (operation) {
+              nativeEngine.endOperation(operation);
+              if (this.activeHydrationDerivedOp === operation) this.activeHydrationDerivedOp = 0;
+            }
+            if (gen === this.activeHydrationGen && this.activeHydrationPhotoId === targetId) {
+              this.activeHydrationDerivedPromise = undefined;
+            }
+            if (this.editorActive && this.isBatch() && this.preloadTimer === -1) {
+              this.queueBatchPrecomputePump(this.preloadGen);
+            }
+          }
+        })();
+        this.activeHydrationDerivedPromise = derivedPromise;
+        await derivedPromise;
+      }
+      if (!isAlive()) return false;
+    }
+
+    if (wantInput && !this.input) return false;
+    if (wantOriginal && !this.original) return false;
+    if (need.needPreview === true && this.hasMaterials() && !this.preview) return false;
+    if (need.needTone === true && hasToneAdjustments(this.tone) && !this.tonedFull) return false;
+    return true;
+  }
+
   private stashEntryIntoCache(entry: CachedPhotoEntry | undefined, pinnedId?: string): void {
     if (!entry) return;
     const prev = this.photoCache.get(entry.id);
-    if (prev && prev !== entry) this.releaseCachedEntry(prev);
+    if (prev && prev !== entry) this.releaseOrDeferCachedEntry(entry.id, prev);
     this.photoCache.set(entry.id, entry);
     this.photoCacheLru.touch(entry.id, entry.estimatedBytes);
+    if (entry.compacted) {
+      this.spillColdEntriesToDisk(this.preloadGen);
+    }
     this.evictPhotoCacheIfNeeded(pinnedId ?? entry.id);
   }
 
@@ -1083,6 +1979,8 @@ struct Index {
 
   private snapshotForCachedEntry(entry: CachedPhotoEntry): CachedPhotoKeysSnapshot {
     return {
+      hasInput: !!entry.input,
+      hasOriginal: !!entry.original,
       croppedOriginalKey: entry.croppedOriginal ? entry.croppedOriginalKey : '',
       hasPreview: !!entry.preview,
       previewKey: entry.preview ? entry.previewKey : '',
@@ -1119,6 +2017,7 @@ struct Index {
     }
     const source = entry.framed ?? entry.croppedToned ?? entry.tonedFull ??
       entry.croppedPreview ?? entry.preview ?? entry.croppedOriginal ?? entry.original;
+    if (!source) return;
     const scaled = this.scaleThumbFromPixelMap(source, 200);
     if (scaled) this.setThumb(this.lookThumbs, item.id, scaled);
   }
@@ -1128,7 +2027,8 @@ struct Index {
       this.exportModalOpen || !!this.exportAttempt || this.cropOpen || this.framingOpen || this.choosingPhoto) {
       return;
     }
-    if (this.busy || this.rendering || this.toneDragging || this.toneRendering || this.borderLoading) {
+    if (this.busy || this.rendering || this.toneDragging || this.toneRendering || this.borderLoading ||
+      !!this.activeHydrationBasePromise || !!this.activeHydrationDerivedPromise) {
       return;
     }
 
@@ -1140,51 +2040,94 @@ struct Index {
         });
         continue;
       }
-      const cached = this.photoCache.get(item.id);
-      if (!cached) continue;
       const expected = this.expectedKeysForItem(item);
-      readinessById.set(item.id, evaluatePhotoCacheReadiness(item, this.snapshotForCachedEntry(cached), expected));
+      const cached = this.photoCache.get(item.id);
+      if (cached) {
+        if (!cached.compacted && isFinalLayerReady(item, this.snapshotForCachedEntry(cached), expected)) {
+          this.updatePrecomputedLookThumb(item, cached, expected);
+          this.compactCachedEntry(cached, item);
+          this.photoCacheLru.updateBytes(item.id, cached.estimatedBytes);
+        }
+        const readiness = evaluatePhotoCacheReadiness(item, this.snapshotForCachedEntry(cached), expected);
+        const itemBusy = this.decodeInFlight.has(item.id) ||
+          this.renderPrecomputeActiveId === item.id ||
+          this.postProcessInFlight.has(item.id) ||
+          this.diskSpillInFlight.has(item.id);
+        if (!readiness.decoded && !itemBusy) {
+          // Purge stale RAM cache entries that require re-decode so they never block serial admission.
+          this.photoCacheLru.remove(item.id);
+          this.photoCache.delete(item.id);
+          this.releaseCachedEntry(cached);
+        } else {
+          readinessById.set(item.id, readiness);
+          continue;
+        }
+      }
+      const disk = this.diskPreviewCache.get(item.id);
+      if (disk) {
+        const diskSnapshot = this.snapshotForDiskEntry(disk);
+        if (isFinalLayerReady(item, diskSnapshot, expected)) {
+          readinessById.set(item.id, evaluatePhotoCacheReadiness(item, diskSnapshot, expected));
+        } else {
+          this.removeDiskCacheEntry(item.id);
+        }
+      }
+    }
+
+    // Spill any cold compacted RAM entries to disk before admitting new work so RAM stays bounded.
+    if (this.diskSpillInFlight.size > 0 || this.spillColdEntriesToDisk(gen)) {
+      return;
+    }
+
+    // Strict serial pipeline: never overlap decode, Vulkan film render, postprocess, or disk spill.
+    if (this.decodeInFlight.size > 0 || !!this.renderPrecomputeActiveId || this.postProcessInFlight.size > 0) {
+      return;
     }
 
     const inFlightIds = new Set<string>();
-    this.decodeInFlight.forEach((_promise: Promise<boolean>, id: string) => inFlightIds.add(id));
-    if (this.renderPrecomputeActiveId) inFlightIds.add(this.renderPrecomputeActiveId);
-    this.postProcessInFlight.forEach((id: string) => inFlightIds.add(id));
-
     const candidates: PrecomputeCandidate[] = planPrecomputeCandidates(
       this.batchItems,
       this.activeIndex,
       this.browseDirection,
       readinessById,
       inFlightIds,
-      BATCH_PRELOAD_MAX_AHEAD
+      BATCH_PRELOAD_MAX_AHEAD,
+      this.currentPrecomputeOrderContext()
     );
-    if (candidates.length === 0) return;
+    if (candidates.length === 0) {
+      if (this.batchGpuPoolDirty) {
+        this.batchGpuPoolDirty = false;
+        void taskpool.execute(new taskpool.Task(clearNativeResources, false), taskpool.Priority.LOW).catch(() => {});
+      }
+      return;
+    }
 
-    // Stage 3: Tone + crop + border postprocess (does not hold native film engine mutex).
+    // Stage 3: Finish postprocess on any already-rendered item first so its intermediates can compact & spill.
     for (const candidate of candidates) {
       if (candidate.stage !== 'postprocess') continue;
       if (this.postProcessInFlight.size >= BATCH_PRECOMPUTE_POSTPROCESS_CONCURRENCY) break;
       const item = this.batchItems[candidate.index];
-      if (item) void this.precomputePostProcess(item, gen);
-    }
-
-    // Stage 2: Native film/paper render (strictly 1 serial slot; preserves active previewCache).
-    if (!this.renderPrecomputeActiveId) {
-      for (const candidate of candidates) {
-        if (candidate.stage !== 'render') continue;
-        const item = this.batchItems[candidate.index];
-        if (item) {
-          void this.startPrecomputeFilmRender(item, gen);
-          break;
-        }
+      if (item) {
+        void this.precomputePostProcess(item, gen);
+        return;
       }
     }
 
-    // Stage 1: Photo/RAW decode (up to 2 JPG/HEIF concurrent, 1 RAW serial, max 2 total).
+    // Stage 2: Native film/paper render on any already-decoded item before decoding a new photo.
+    for (const candidate of candidates) {
+      if (candidate.stage !== 'render') continue;
+      const item = this.batchItems[candidate.index];
+      if (item) {
+        void this.startPrecomputeFilmRender(item, gen);
+        return;
+      }
+    }
+
+    // Stage 1: Decode next highest-priority photo strictly one at a time.
     for (const candidate of candidates) {
       if (candidate.stage !== 'decode') continue;
       if (this.decodePhotoActive + this.decodeRawActive >= BATCH_PRECOMPUTE_PHOTO_DECODE_CONCURRENCY) break;
+      if (this.countUncompactedPipelineEntries() >= BATCH_PRECOMPUTE_MAX_UNCOMPACTED) break;
       const item = this.batchItems[candidate.index];
       if (!item) continue;
       const knownPhoto = isKnownPhotoFilename(item.name);
@@ -1193,8 +2136,9 @@ struct Index {
           continue;
         }
       }
-      if (!this.canAdmitPrecomputeDecode(item.id)) continue;
+      if (!this.canAdmitPrecomputeDecode(item.id, !knownPhoto)) continue;
       void this.startPrecomputeDecode(item, gen, !knownPhoto);
+      return;
     }
   }
 
@@ -1223,69 +2167,117 @@ struct Index {
       !this.batchItems.some((entry: BatchPhotoState) => entry.id === targetId);
     const isCancelled = (): boolean => isHardStale() ||
       (gen !== this.preloadGen && this.activeItem()?.id !== targetId);
-    if (isHardStale() || this.photoCache.has(targetId) || this.stagePhotoId === targetId) return false;
+    const existingAtStart = this.photoCache.get(targetId);
+    if (isHardStale() || this.stagePhotoId === targetId || (existingAtStart && existingAtStart.input && existingAtStart.original)) {
+      return false;
+    }
 
     const knownPhoto = isKnownPhotoFilename(item.name);
     const knownRaw = isKnownRawFilename(item.name);
+    const needsFilmRender = hasBatchMaterials(item);
+    const skipOriginalForFilmRender = needsFilmRender && this.baseThumbs.has(targetId);
+    const needRawDisplay = !(skipOriginalForFilmRender && item.widthPx > 0 && item.linear);
     const cacheDir = (this.getUIContext().getHostContext() as common.UIAbilityContext).cacheDir;
     let file: fs.File | undefined;
     let operation = 0;
     let raw = false;
     try {
       file = fs.openSync(targetUri, fs.OpenMode.READ_ONLY);
-      let frame: RawFrame;
+      let frame: RawFrame | undefined;
+      let directOriginal: image.PixelMap | undefined;
+      let frameWidth = 0;
+      let frameHeight = 0;
+      let frameWarning = '';
       let rotation = 0;
       if (knownPhoto) {
-        frame = await this.readPhoto(file.fd, true, () => isCancelled());
+        if (!needsFilmRender) {
+          const direct = await this.readPhotoPixelMapOnly(file.fd, () => isCancelled());
+          directOriginal = direct.pixelMap;
+          frameWidth = direct.width;
+          frameHeight = direct.height;
+        } else {
+          frame = await this.readPhoto(file.fd, true, () => isCancelled());
+          frameWidth = frame.width;
+          frameHeight = frame.height;
+        }
       } else {
         operation = nativeEngine.beginOperation();
         this.decodeOperations.set(targetId, operation);
         try {
           frame = await taskpool.execute(
-            new taskpool.Task(decodeRaw, file.fd, cacheDir, operation), taskpool.Priority.LOW
+            new taskpool.Task(decodeRaw, file.fd, cacheDir, operation, needRawDisplay, needsFilmRender), taskpool.Priority.LOW
           ) as RawFrame;
           raw = true;
+          frameWidth = frame.width;
+          frameHeight = frame.height;
+          frameWarning = frame.warning ?? '';
         } catch (err) {
           if (isCancelled()) return false;
           if (knownRaw) return false;
-          frame = await this.readPhoto(file.fd, true, () => isCancelled());
+          if (!needsFilmRender) {
+            const direct = await this.readPhotoPixelMapOnly(file.fd, () => isCancelled());
+            directOriginal = direct.pixelMap;
+            frameWidth = direct.width;
+            frameHeight = direct.height;
+          } else {
+            frame = await this.readPhoto(file.fd, true, () => isCancelled());
+            frameWidth = frame.width;
+            frameHeight = frame.height;
+          }
         }
       }
-      if (isCancelled() || this.stagePhotoId === targetId) return false;
-      if (raw && frame.displayPixels) {
-        rotation = await rawPreviewRotation(file.fd, frame.displayPixels, frame.width, frame.height);
+      if (isCancelled() || this.stagePhotoId === targetId) {
+        directOriginal?.release();
+        return false;
       }
-      if (isCancelled() || this.stagePhotoId === targetId) return false;
-      const buf = frame.displayPixels ?? frame.pixels;
-      if (raw && !frame.displayPixels) return false;
-      const original = orientedPixelMap(buf, frame.width, frame.height, rotation);
-      if (isHardStale() || this.stagePhotoId === targetId || this.photoCache.has(targetId)) {
-        original.release();
+      if (raw && frame) {
+        if (frame.displayPixels) {
+          rotation = await rawPreviewRotation(file.fd, frame.displayPixels, frameWidth, frameHeight);
+        } else if (!needRawDisplay) {
+          rotation = item.rawRotation;
+        } else {
+          return false;
+        }
+      }
+      if (isCancelled() || this.stagePhotoId === targetId) {
+        directOriginal?.release();
+        return false;
+      }
+      let original: image.PixelMap | undefined = directOriginal;
+      if (!original && !skipOriginalForFilmRender && frame) {
+        const buf = frame.displayPixels ?? frame.pixels;
+        if (!buf || (raw && !frame.displayPixels)) return false;
+        original = orientedPixelMap(buf, frameWidth, frameHeight, rotation);
+      }
+      const existingNow = this.photoCache.get(targetId);
+      if (isHardStale() || this.stagePhotoId === targetId ||
+        (existingNow && existingNow.input && (existingNow.original || skipOriginalForFilmRender))) {
+        original?.release();
         return false;
       }
       const liveItem = this.batchItems.find((entry: BatchPhotoState) => entry.id === targetId);
       if (!liveItem) {
-        original.release();
+        original?.release();
         return false;
       }
       liveItem.linear = raw;
-      liveItem.widthPx = frame.width;
-      liveItem.heightPx = frame.height;
+      liveItem.widthPx = frameWidth;
+      liveItem.heightPx = frameHeight;
       liveItem.rawRotation = rotation;
       liveItem.failedLoad = false;
-      liveItem.warning = frame.warning ?? '';
-      this.applyPendingCropIfNeeded(liveItem, frame.width, frame.height, rotation);
-      if (!this.baseThumbs.has(targetId)) {
+      liveItem.warning = frameWarning;
+      this.applyPendingCropIfNeeded(liveItem, frameWidth, frameHeight, rotation);
+      if (!this.baseThumbs.has(targetId) && original) {
         const thumb = this.scaleThumbFromPixelMap(original, 200);
         if (thumb) this.setThumb(this.baseThumbs, targetId, thumb);
       }
       const entry: CachedPhotoEntry = {
         id: targetId,
         uri: targetUri,
-        input: frame.pixels,
+        input: frame ? frame.pixels : undefined,
         linear: raw,
-        widthPx: frame.width,
-        heightPx: frame.height,
+        widthPx: frameWidth,
+        heightPx: frameHeight,
         rawRotation: rotation,
         warning: liveItem.warning,
         original,
@@ -1295,11 +2287,14 @@ struct Index {
         tonedFullKey: '',
         croppedTonedKey: '',
         framedKey: '',
+        compacted: false,
         estimatedBytes: 0
       };
+      this.compactCachedEntry(entry, liveItem);
       entry.estimatedBytes = this.estimateEntryBytes(entry);
       this.stashEntryIntoCache(entry, this.stagePhotoId);
-      AppLog.record('precompute decode id=' + targetId + ' raw=' + raw + ' ms=' + (Date.now() - started));
+      AppLog.record('precompute decode id=' + targetId + ' raw=' + raw + ' compacted=' + entry.compacted +
+        ' bytes=' + entry.estimatedBytes + ' ms=' + (Date.now() - started));
       return true;
     } catch (_) {
       return false;
@@ -1324,7 +2319,21 @@ struct Index {
     }
 
     const started = Date.now();
-    const inputCopy = entry.input.slice(0);
+    let inputCopy: ArrayBuffer | undefined;
+    if (entry.input) {
+      // Transfer ownership directly to taskpool instead of cloning a duplicate 23 MB RAW float32 buffer.
+      inputCopy = entry.input;
+      entry.input = undefined;
+      entry.estimatedBytes = this.estimateEntryBytes(entry);
+      this.photoCacheLru.updateBytes(targetId, entry.estimatedBytes);
+    } else if (!entry.linear && entry.rawRotation === 0 && entry.original) {
+      try {
+        inputCopy = this.extractRgbaBuffer(entry.original);
+      } catch (_) {
+        inputCopy = undefined;
+      }
+    }
+    if (!inputCopy) return Promise.resolve(false);
     const width = entry.widthPx;
     const height = entry.heightPx;
     const linear = entry.linear;
@@ -1336,6 +2345,7 @@ struct Index {
     this.renderPrecomputeActiveId = targetId;
     this.renderPrecomputeTargetKey = wantRenderKey;
     this.renderPrecomputeOperation = operation;
+    this.batchGpuPoolDirty = true;
 
     const promise = (async (): Promise<boolean> => {
       try {
@@ -1365,6 +2375,11 @@ struct Index {
         if (!this.editorActive || this.exportModalOpen || !!this.exportAttempt ||
           !liveEntry || !liveItem || this.stagePhotoId === targetId || currentRenderKey !== wantRenderKey) {
           rendered.release();
+          if (liveEntry && !liveEntry.compacted && !liveEntry.input && !liveEntry.preview) {
+            this.photoCacheLru.remove(targetId);
+            this.photoCache.delete(targetId);
+            this.releaseOrDeferCachedEntry(targetId, liveEntry);
+          }
           return false;
         }
         liveEntry.preview?.release();
@@ -1386,17 +2401,29 @@ struct Index {
           liveEntry.framed = undefined;
           liveEntry.framedKey = '';
         }
-        liveEntry.estimatedBytes = this.estimateEntryBytes(liveEntry);
-        this.photoCacheLru.updateBytes(targetId, liveEntry.estimatedBytes);
-        this.evictPhotoCacheIfNeeded(targetId);
+        liveEntry.compacted = false;
         const expected = this.expectedKeysForItem(liveItem);
-        if (expected.geometryKey === 'full' && !expected.tonedFullKey && !expected.framedKey &&
-          liveItem.pendingCropRatio.length === 0) {
+        if (isFinalLayerReady(liveItem, this.snapshotForCachedEntry(liveEntry), expected)) {
           this.updatePrecomputedLookThumb(liveItem, liveEntry, expected);
+          this.compactCachedEntry(liveEntry, liveItem);
+        } else {
+          liveEntry.estimatedBytes = this.estimateEntryBytes(liveEntry);
         }
-        AppLog.record('precompute render id=' + targetId + ' dir=' + dirSnapshot + ' ms=' + (Date.now() - started));
+        this.photoCacheLru.updateBytes(targetId, liveEntry.estimatedBytes);
+        if (liveEntry.compacted) {
+          this.spillColdEntriesToDisk(gen);
+        }
+        this.evictPhotoCacheIfNeeded(targetId);
+        AppLog.record('precompute render id=' + targetId + ' dir=' + dirSnapshot + ' compacted=' + liveEntry.compacted +
+          ' cacheMB=' + (this.photoCacheLru.totalBytes() / (1024 * 1024)).toFixed(1) + ' ms=' + (Date.now() - started));
         return true;
       } catch (_) {
+        const orphaned = this.photoCache.get(targetId);
+        if (orphaned && !orphaned.compacted && !orphaned.input && !orphaned.preview) {
+          this.photoCacheLru.remove(targetId);
+          this.photoCache.delete(targetId);
+          this.releaseOrDeferCachedEntry(targetId, orphaned);
+        }
         return false;
       } finally {
         nativeEngine.endOperation(operation);
@@ -1427,7 +2454,9 @@ struct Index {
       }
       this.applyPendingCropIfNeeded(liveItem, entry.widthPx, entry.heightPx, entry.rawRotation);
       let expected = this.expectedKeysForItem(liveItem);
-      if (expected.renderKey && (!entry.preview || entry.previewKey !== expected.renderKey)) {
+      const toneAlreadyReady = expected.tonedFullKey.length > 0 &&
+        !!entry.tonedFull && entry.tonedFullKey === expected.tonedFullKey;
+      if (expected.renderKey && !toneAlreadyReady && (!entry.preview || entry.previewKey !== expected.renderKey)) {
         return;
       }
 
@@ -1468,7 +2497,9 @@ struct Index {
           return;
         }
         expected = this.expectedKeysForItem(liveItem);
-        if (expected.renderKey && (!entry.preview || entry.previewKey !== expected.renderKey)) return;
+        const postOverlayToneReady = expected.tonedFullKey.length > 0 &&
+          !!entry.tonedFull && entry.tonedFullKey === expected.tonedFullKey;
+        if (expected.renderKey && !postOverlayToneReady && (!entry.preview || entry.previewKey !== expected.renderKey)) return;
         if (expected.tonedFullKey && (!entry.tonedFull || entry.tonedFullKey !== expected.tonedFullKey)) return;
       }
 
@@ -1490,12 +2521,13 @@ struct Index {
         entry.croppedToned = undefined;
         entry.croppedTonedKey = '';
       } else {
-        if (!entry.croppedOriginal || entry.croppedOriginalKey !== geomKey) {
+        if (!expected.renderKey && !expected.tonedFullKey && entry.original &&
+          (!entry.croppedOriginal || entry.croppedOriginalKey !== geomKey)) {
           entry.croppedOriginal?.release();
           entry.croppedOriginal = editedPhoto(entry.original, liveItem.geometry);
           entry.croppedOriginalKey = entry.croppedOriginal ? geomKey : '';
         }
-        if (expected.renderKey && entry.preview &&
+        if (expected.renderKey && !expected.tonedFullKey && entry.preview &&
           (!entry.croppedPreview || entry.croppedPreviewKey !== (expected.renderKey + '|' + geomKey))) {
           entry.croppedPreview?.release();
           entry.croppedPreview = editedPhoto(entry.preview, liveItem.geometry);
@@ -1521,21 +2553,29 @@ struct Index {
           const fullMap = entry.tonedFull ?? entry.preview ?? entry.original;
           const baseMap = entry.croppedToned ?? entry.tonedFull ?? entry.croppedPreview ?? entry.preview ??
             entry.croppedOriginal ?? entry.original;
-          const borderFilmName = this.borderFilm(expected.renderKey ? liveItem.film : '');
-          const nextFramed = composeBorder(framing ? fullMap : baseMap, liveBorder, liveOverlay,
-            borderFilmName, 0, framing);
-          entry.framed?.release();
-          entry.framed = nextFramed;
-          entry.framedKey = expected.framedKey;
+          const borderSrc = framing ? fullMap : baseMap;
+          if (borderSrc) {
+            const borderFilmName = this.borderFilm(expected.renderKey ? liveItem.film : '');
+            const nextFramed = composeBorder(borderSrc, liveBorder, liveOverlay,
+              borderFilmName, 0, framing);
+            entry.framed?.release();
+            entry.framed = nextFramed;
+            entry.framedKey = expected.framedKey;
+          }
         }
       }
 
+      this.updatePrecomputedLookThumb(liveItem, entry, expected);
+      this.compactCachedEntry(entry, liveItem);
       entry.estimatedBytes = this.estimateEntryBytes(entry);
       this.photoCacheLru.updateBytes(targetId, entry.estimatedBytes);
+      if (entry.compacted) {
+        this.spillColdEntriesToDisk(gen);
+      }
       this.evictPhotoCacheIfNeeded(targetId);
-      this.updatePrecomputedLookThumb(liveItem, entry, expected);
       AppLog.record('precompute ready id=' + targetId + ' render=' + (expected.renderKey.length > 0) +
         ' tone=' + (expected.tonedFullKey.length > 0) + ' framed=' + (expected.framedKey.length > 0) +
+        ' compacted=' + entry.compacted + ' cacheMB=' + (this.photoCacheLru.totalBytes() / (1024 * 1024)).toFixed(1) +
         ' ms=' + (Date.now() - started));
     } catch (_) {
       // Best-effort background precomputation; foreground switch will compute if missed.
@@ -1693,8 +2733,8 @@ struct Index {
   }
 
   private displayedPhoto(): image.PixelMap | undefined {
-    if (this.compare) return this.croppedOriginal ?? this.original;
-    if (this.toneDragging && !this.framed) return this.untonedDisplayBase();
+    if (this.compare) return this.croppedOriginal ?? this.original ?? this.printMap();
+    if (this.toneDragging && !this.framed) return this.untonedDisplayBase() ?? this.printMap();
     return this.printMap();
   }
 
@@ -1802,15 +2842,54 @@ struct Index {
     return this.borderFramings.get(this.framingKey(border, angle));
   }
 
+  private borderBaseSize(): image.Size | undefined {
+    const map = this.borderBase();
+    if (map) {
+      try { return map.getImageInfoSync().size; } catch (_) {}
+    }
+    if (this.widthPx <= 0 || this.heightPx <= 0) return undefined;
+    const totalRot = (this.rawRotation + this.geometry.angle) % 360;
+    const sideways = totalRot % 180 !== 0;
+    const rotW = sideways ? this.heightPx : this.widthPx;
+    const rotH = sideways ? this.widthPx : this.heightPx;
+    return {
+      width: Math.max(1, Math.round(rotW * (this.geometry.right - this.geometry.left))),
+      height: Math.max(1, Math.round(rotH * (this.geometry.bottom - this.geometry.top)))
+    };
+  }
+
   private canAdjustFraming(): boolean {
     const border = this.currentBorder();
-    const size = this.borderBase()?.getImageInfoSync().size;
+    const size = this.borderBaseSize();
     if (!size || !border.windows.length) return false;
     return !!this.framingFor(border) || border.windows.some((_window: number[], index: number) => {
       const aperture = borderAperture(border, index);
       return Math.min(Math.abs(size.width - size.height * aperture),
         Math.abs(size.height - size.width / aperture)) > 1;
     });
+  }
+
+  private async openGeometryEditor(wantFraming: boolean): Promise<void> {
+    if (this.busy || !this.hasStagePhoto()) return;
+    this.cancelBatchPreload();
+    this.stopPreview(true);
+    this.borderRequest++;
+    this.borderLoading = false;
+    this.compare = false;
+    const targetId = this.stagePhotoId;
+    const needPreview = this.hasMaterials() && !this.preview;
+    const needTone = hasToneAdjustments(this.tone) && !this.tonedFull;
+    if (!this.original || needPreview || needTone) {
+      const ok = await this.ensureActiveStageHydrated({
+        needInput: needPreview,
+        needOriginal: true,
+        needPreview: needPreview,
+        needTone: needTone
+      });
+      if (!ok || !this.editorActive || this.stagePhotoId !== targetId) return;
+    }
+    if (wantFraming && this.canAdjustFraming()) this.framingOpen = true;
+    else this.cropOpen = true;
   }
 
   private defaultFraming(): PhotoGeometry {
@@ -1901,15 +2980,29 @@ struct Index {
   }
 
   private async chooseBorder(border: FrameBorder): Promise<void> {
-    if (this.busy || !this.original) return;
+    if (this.busy || !this.hasStagePhoto()) return;
     if (!this.borderLoading && border.id === this.borderId) return;
     this.cancelBatchPreload();
     const request = ++this.borderRequest;
+    const targetId = this.stagePhotoId;
     this.borderLoading = true;
     try {
       const overlay = await this.getOrLoadBorderOverlay(border);
+      if (request !== this.borderRequest || !this.editorActive || this.stagePhotoId !== targetId) return;
       const framing = this.framingFor(border);
-      const photo = framing ? this.effectiveFull() : this.borderBase();
+      let photo = framing ? this.effectiveFull() : this.borderBase();
+      if (!photo) {
+        const needPreview = this.hasMaterials() && !this.preview;
+        const needTone = hasToneAdjustments(this.tone) && !this.tonedFull;
+        const ok = await this.ensureActiveStageHydrated({
+          needInput: needPreview,
+          needOriginal: true,
+          needPreview: needPreview,
+          needTone: needTone
+        });
+        if (!ok || request !== this.borderRequest || !this.editorActive || this.stagePhotoId !== targetId) return;
+        photo = framing ? this.effectiveFull() : this.borderBase();
+      }
       if (!photo || request !== this.borderRequest || !this.editorActive) return;
       const next = border.id ? composeBorder(photo, border, overlay, this.borderFilm(this.goodFilm), 0, framing) :
         undefined;
@@ -2015,8 +3108,8 @@ struct Index {
 
   private requestPhotos(uris: string[], recipe?: HomeRecipe): void {
     const hasUnsaved = countUnsavedPhotos(this.batchItems) > 0 || this.dirty || this.rendering ||
-      (!!this.original && !this.matched) || this.borderLoading;
-    if ((this.original || this.batchItems.length > 0) && hasUnsaved) {
+      (this.hasStagePhoto() && !this.matched) || this.borderLoading;
+    if ((this.hasStagePhoto() || this.batchItems.length > 0) && hasUnsaved) {
       this.replacementUris = uris.slice();
       this.replacementRecipe = recipe;
       this.replaceDialog.open();
@@ -2048,6 +3141,7 @@ struct Index {
   }
 
   private releaseStageMaps(): void {
+    this.cancelActiveHydration();
     const prevOriginal = this.original;
     const prevPreview = this.preview;
     const prevCropOriginal = this.croppedOriginal;
@@ -2128,6 +3222,8 @@ struct Index {
     this.previousActiveIndex = -1;
     this.browseDirection = 0;
     this.recentPhotoId = '';
+    this.filmstripVisibleRange = undefined;
+    this.overviewVisibleRange = undefined;
     this.syncAll = true;
     this.bumpBatch();
     if (recipe) AppLog.record('home recipe batch ' + recipe.id + ' count=' + items.length);
@@ -2190,7 +3286,7 @@ struct Index {
   }
 
   private async switchToPhoto(index: number): Promise<void> {
-    if (index === this.activeIndex && this.original && this.stagePhotoId === this.batchItems[index]?.id) return;
+    if (index === this.activeIndex && this.hasStagePhoto() && this.stagePhotoId === this.batchItems[index]?.id) return;
     if (index < 0 || index >= this.batchItems.length) return;
     if (this.exportAttempt || this.exportModalState === 'running' || this.exportModalState === 'waitingGrant') return;
     await this.loadActiveBatchItem(index);
@@ -2225,121 +3321,205 @@ struct Index {
     }
 
     const nextGeometry = clonePhotoGeometry(item.geometry);
-    const wantGeomKey = geometryCacheKey(nextGeometry);
-    const wantRenderKey = hasBatchMaterials(item) ? renderCacheKey(item.film, item.paper, item.values) : '';
-    const wantToneOnlyKey = toneCacheKey(item.tone);
+    const expected = this.expectedKeysForItem(item);
+    const wantGeomKey = expected.geometryKey;
+    const wantRenderKey = expected.renderKey;
+    const wantToneOnlyKey = expected.toneOnlyKey;
     const border = this.borders.find((b: FrameBorder) => b.id === item.borderId) ?? NO_FRAME;
-    const wantFramingKey = framingCacheKey(item.borderId, nextGeometry.angle, item.borderFramings);
-
-    let nextCroppedOriginal: image.PixelMap | undefined = undefined;
-    if (wantGeomKey === 'full') {
-      cached.croppedOriginal?.release();
-    } else if (cached.croppedOriginal && cached.croppedOriginalKey === wantGeomKey) {
-      nextCroppedOriginal = cached.croppedOriginal;
-    } else {
-      cached.croppedOriginal?.release();
-      try {
-        nextCroppedOriginal = editedPhoto(cached.original, nextGeometry);
-      } catch (_) {
-        nextCroppedOriginal = undefined;
-      }
-    }
-
-    let nextPreview: image.PixelMap | undefined = undefined;
-    let nextCroppedPreview: image.PixelMap | undefined = undefined;
-    let previewHit = false;
-    if (wantRenderKey && cached.preview && cached.previewKey === wantRenderKey) {
-      previewHit = true;
-      nextPreview = cached.preview;
-      if (wantGeomKey === 'full') {
-        cached.croppedPreview?.release();
-      } else if (cached.croppedPreview && cached.croppedPreviewKey === (wantRenderKey + '|' + wantGeomKey)) {
-        nextCroppedPreview = cached.croppedPreview;
-      } else {
-        cached.croppedPreview?.release();
-        try {
-          nextCroppedPreview = editedPhoto(nextPreview, nextGeometry);
-        } catch (_) {
-          nextCroppedPreview = undefined;
-        }
-      }
-    } else {
-      cached.preview?.release();
-      cached.croppedPreview?.release();
-    }
-
-    const needsRender = wantRenderKey.length > 0 && !previewHit;
-    const baseKey = previewHit ? wantRenderKey : 'orig';
-    const wantFullToneKey = !needsRender ? tonedCacheKey(baseKey, wantToneOnlyKey) : '';
-    let nextTonedFull: image.PixelMap | undefined = undefined;
-    let nextCroppedToned: image.PixelMap | undefined = undefined;
-    let toneHit = false;
-    if (wantFullToneKey && cached.tonedFull && cached.tonedFullKey === wantFullToneKey) {
-      toneHit = true;
-      nextTonedFull = cached.tonedFull;
-      if (wantGeomKey === 'full') {
-        cached.croppedToned?.release();
-      } else if (cached.croppedToned && cached.croppedTonedKey === (wantFullToneKey + '|' + wantGeomKey)) {
-        nextCroppedToned = cached.croppedToned;
-      } else {
-        cached.croppedToned?.release();
-        try {
-          nextCroppedToned = editedPhoto(nextTonedFull, nextGeometry);
-        } catch (_) {
-          nextCroppedToned = undefined;
-        }
-      }
-    } else {
-      cached.tonedFull?.release();
-      cached.croppedToned?.release();
-    }
-
-    const needsTone = !needsRender && wantToneOnlyKey.length > 0 && !toneHit;
-    const frameBaseKey = toneHit ? wantFullToneKey : baseKey;
-    const borderFilmName = this.borderFilm(previewHit ? item.film : '');
-    const wantFramedKey = framedCacheKey(frameBaseKey, wantGeomKey, item.borderId, borderFilmName, wantFramingKey);
     const cachedOverlay = border.width > 0 ? this.borderOverlayCache.get(border.id) : undefined;
     if (cachedOverlay) {
       this.borderOverlayLru.touch(border.id, estimatePixelMapBytes(border.width, border.height));
     }
 
+    const finalHit = isFinalLayerReady(item, this.snapshotForCachedEntry(cached), expected);
+
+    let nextCroppedOriginal: image.PixelMap | undefined = undefined;
+    let nextPreview: image.PixelMap | undefined = undefined;
+    let nextCroppedPreview: image.PixelMap | undefined = undefined;
+    let nextTonedFull: image.PixelMap | undefined = undefined;
+    let nextCroppedToned: image.PixelMap | undefined = undefined;
     let nextFramed: image.PixelMap | undefined = undefined;
+    let previewHit = false;
+    let toneHit = false;
     let framedHit = false;
+    let needsRender = false;
+    let needsTone = false;
     let needsOverlayLoad = false;
-    if (!item.borderId) {
-      cached.framed?.release();
-    } else if (cached.framed && cached.framedKey === wantFramedKey) {
-      nextFramed = cached.framed;
-      framedHit = true;
-      if (border.width > 0 && !cachedOverlay) needsOverlayLoad = true;
-    } else {
-      cached.framed?.release();
-      if (border.width === 0 || cachedOverlay) {
-        const framing = item.borderFramings.get(this.framingKey(border, nextGeometry.angle));
-        const fullPhotoMap = nextTonedFull ?? nextPreview ?? cached.original;
-        const basePhotoMap = nextCroppedToned ?? nextTonedFull ?? nextCroppedPreview ?? nextPreview ??
-          nextCroppedOriginal ?? cached.original;
-        try {
-          nextFramed = composeBorder(framing ? fullPhotoMap : basePhotoMap, border, cachedOverlay,
-            borderFilmName, 0, framing);
-        } catch (_) {
-          nextFramed = undefined;
+    let stagePreviewKey = '';
+    let stageToneKey = '';
+    let stageFramedKey = '';
+
+    if (finalHit) {
+      // Fast path for fully precomputed (including compacted) entries: keep exact final display layer with zero re-render.
+      if (wantGeomKey === 'full') {
+        cached.croppedOriginal?.release();
+      } else if (cached.croppedOriginal && cached.croppedOriginalKey === wantGeomKey) {
+        nextCroppedOriginal = cached.croppedOriginal;
+      } else {
+        cached.croppedOriginal?.release();
+        if (cached.original) {
+          try { nextCroppedOriginal = editedPhoto(cached.original, nextGeometry); } catch (_) {}
+        }
+      }
+
+      if (wantRenderKey) {
+        previewHit = true;
+        stagePreviewKey = wantRenderKey;
+        if (cached.preview && cached.previewKey === wantRenderKey) {
+          nextPreview = cached.preview;
+        } else {
+          cached.preview?.release();
+        }
+        if (wantGeomKey !== 'full' && cached.croppedPreview &&
+          cached.croppedPreviewKey === (wantRenderKey + '|' + wantGeomKey)) {
+          nextCroppedPreview = cached.croppedPreview;
+        } else {
+          cached.croppedPreview?.release();
         }
       } else {
-        needsOverlayLoad = true;
+        cached.preview?.release();
+        cached.croppedPreview?.release();
+      }
+
+      if (expected.tonedFullKey) {
+        toneHit = true;
+        stageToneKey = expected.tonedFullKey;
+        if (cached.tonedFull && cached.tonedFullKey === expected.tonedFullKey) {
+          nextTonedFull = cached.tonedFull;
+        } else {
+          cached.tonedFull?.release();
+        }
+        if (wantGeomKey !== 'full' && cached.croppedToned &&
+          cached.croppedTonedKey === (expected.tonedFullKey + '|' + wantGeomKey)) {
+          nextCroppedToned = cached.croppedToned;
+        } else {
+          cached.croppedToned?.release();
+        }
+      } else {
+        cached.tonedFull?.release();
+        cached.croppedToned?.release();
+      }
+
+      if (expected.framedKey && cached.framed && cached.framedKey === expected.framedKey) {
+        nextFramed = cached.framed;
+        framedHit = true;
+        stageFramedKey = expected.framedKey;
+        if (border.width > 0 && !cachedOverlay) needsOverlayLoad = true;
+      } else {
+        cached.framed?.release();
+      }
+    } else {
+      // Partial hit (uncompacted entry or JPG with original only): recover JPG input if needed and reuse valid layers.
+      if (!cached.input && cached.original && !cached.linear && cached.rawRotation === 0) {
+        try { cached.input = this.extractRgbaBuffer(cached.original); } catch (_) {}
+      }
+
+      if (wantGeomKey === 'full') {
+        cached.croppedOriginal?.release();
+      } else if (cached.croppedOriginal && cached.croppedOriginalKey === wantGeomKey) {
+        nextCroppedOriginal = cached.croppedOriginal;
+      } else {
+        cached.croppedOriginal?.release();
+        if (cached.original) {
+          try {
+            nextCroppedOriginal = editedPhoto(cached.original, nextGeometry);
+          } catch (_) {
+            nextCroppedOriginal = undefined;
+          }
+        }
+      }
+
+      if (wantRenderKey && cached.preview && cached.previewKey === wantRenderKey) {
+        previewHit = true;
+        stagePreviewKey = wantRenderKey;
+        nextPreview = cached.preview;
+        if (wantGeomKey === 'full') {
+          cached.croppedPreview?.release();
+        } else if (cached.croppedPreview && cached.croppedPreviewKey === (wantRenderKey + '|' + wantGeomKey)) {
+          nextCroppedPreview = cached.croppedPreview;
+        } else {
+          cached.croppedPreview?.release();
+          try {
+            nextCroppedPreview = editedPhoto(nextPreview, nextGeometry);
+          } catch (_) {
+            nextCroppedPreview = undefined;
+          }
+        }
+      } else {
+        cached.preview?.release();
+        cached.croppedPreview?.release();
+      }
+
+      needsRender = wantRenderKey.length > 0 && !previewHit;
+      const baseKey = previewHit ? wantRenderKey : 'orig';
+      const wantFullToneKey = !needsRender ? tonedCacheKey(baseKey, wantToneOnlyKey) : '';
+      if (wantFullToneKey && cached.tonedFull && cached.tonedFullKey === wantFullToneKey) {
+        toneHit = true;
+        stageToneKey = wantFullToneKey;
+        nextTonedFull = cached.tonedFull;
+        if (wantGeomKey === 'full') {
+          cached.croppedToned?.release();
+        } else if (cached.croppedToned && cached.croppedTonedKey === (wantFullToneKey + '|' + wantGeomKey)) {
+          nextCroppedToned = cached.croppedToned;
+        } else {
+          cached.croppedToned?.release();
+          try {
+            nextCroppedToned = editedPhoto(nextTonedFull, nextGeometry);
+          } catch (_) {
+            nextCroppedToned = undefined;
+          }
+        }
+      } else {
+        cached.tonedFull?.release();
+        cached.croppedToned?.release();
+      }
+
+      needsTone = !needsRender && wantToneOnlyKey.length > 0 && !toneHit;
+      const frameBaseKey = toneHit ? wantFullToneKey : baseKey;
+      const borderFilmName = this.borderFilm(previewHit ? item.film : '');
+      const wantFramedKey = framedCacheKey(frameBaseKey, wantGeomKey, item.borderId, borderFilmName, expected.framingKey);
+      if (!item.borderId) {
+        cached.framed?.release();
+      } else if (cached.framed && cached.framedKey === wantFramedKey) {
+        nextFramed = cached.framed;
+        framedHit = true;
+        stageFramedKey = wantFramedKey;
+        if (border.width > 0 && !cachedOverlay) needsOverlayLoad = true;
+      } else {
+        cached.framed?.release();
+        if (border.width === 0 || cachedOverlay) {
+          const framing = item.borderFramings.get(this.framingKey(border, nextGeometry.angle));
+          const fullPhotoMap = nextTonedFull ?? nextPreview ?? cached.original;
+          const basePhotoMap = nextCroppedToned ?? nextTonedFull ?? nextCroppedPreview ?? nextPreview ??
+            nextCroppedOriginal ?? cached.original;
+          const borderSrc = framing ? fullPhotoMap : basePhotoMap;
+          if (borderSrc) {
+            try {
+              nextFramed = composeBorder(borderSrc, border, cachedOverlay,
+                borderFilmName, 0, framing);
+              if (nextFramed) stageFramedKey = wantFramedKey;
+            } catch (_) {
+              nextFramed = undefined;
+            }
+          }
+        } else {
+          needsOverlayLoad = true;
+        }
       }
     }
 
-    // Stash previous active photo only after target PixelMaps are ready so ArkUI never renders an empty frame.
+    // Compact previous active photo before stashing so inactive cache stays <= ~7.3 MB/photo.
     if (stashedPrev) {
+      const prevItem = this.batchItems.find((e: BatchPhotoState) => e.id === stashedPrev.id);
+      if (prevItem) this.compactCachedEntry(stashedPrev, prevItem);
       this.stashEntryIntoCache(stashedPrev, targetId);
     }
 
     this.stagePhotoId = targetId;
     this.stageGeometryKey = wantGeomKey;
-    this.stagePreviewKey = previewHit ? wantRenderKey : '';
-    this.stageToneKey = toneHit ? wantFullToneKey : '';
-    this.stageFramedKey = nextFramed ? wantFramedKey : '';
+    this.stagePreviewKey = stagePreviewKey;
+    this.stageToneKey = stageToneKey;
+    this.stageFramedKey = stageFramedKey;
     this.activeIndex = index;
     this.sourceUri = item.uri;
     this.sourceName = item.name;
@@ -2392,25 +3572,28 @@ struct Index {
     this.importing = false;
     this.busy = false;
     this.message = noticeAfterLoad || item.warning;
+    this.spillColdEntriesToDisk(this.preloadGen);
     this.evictPhotoCacheIfNeeded(targetId);
 
-    if (!this.baseThumbs.has(targetId)) {
+    if (!this.baseThumbs.has(targetId) && cached.original) {
       const thumb = this.scaleThumbFromPixelMap(cached.original, 200);
       if (thumb) this.setThumb(this.baseThumbs, targetId, thumb);
     }
     this.updateMaterialOrderHint();
     this.borderSourceRevision++;
     this.bumpBatch();
-    AppLog.record('switch cache hit index=' + index + ' dir=' + this.browseDirection + ' previewHit=' + previewHit +
+    AppLog.record('switch cache hit index=' + index + ' dir=' + this.browseDirection + ' finalHit=' + finalHit +
+      ' compacted=' + cached.compacted + ' previewHit=' + previewHit +
       ' toneHit=' + toneHit + ' framedHit=' + framedHit + ' ms=' + (Date.now() - startedAt));
 
     if (needsOverlayLoad && item.borderId) {
       const overlay = await this.getOrLoadBorderOverlay(border);
       if (this.currentImport(revision) && this.stagePhotoId === targetId && this.borderId === item.borderId) {
         this.borderOverlay = overlay;
-        if (!this.framed && overlay && this.original) {
-          this.replaceFrame(this.borderBase() ?? this.original, this.effectiveFull() ?? this.original,
-            previewHit ? this.film : '');
+        if (!this.framed && overlay && (this.borderBase() || this.original)) {
+          const base = this.borderBase() ?? this.original!;
+          const full = this.effectiveFull() ?? this.original!;
+          this.replaceFrame(base, full, previewHit ? this.film : '');
           this.borderSourceRevision++;
         }
       }
@@ -2429,6 +3612,9 @@ struct Index {
         }
       } else {
         this.updateActiveLookThumb();
+        if (!this.input || !this.original || (wantGeomKey !== 'full' && !this.croppedOriginal)) {
+          this.scheduleSilentActiveHydration(60);
+        }
       }
       if (cached.linear && this.editorActive && this.activeItem()?.id === targetId) {
         this.scheduleRawPredecode(350);
@@ -2461,6 +3647,7 @@ struct Index {
     const canJoinDecode = this.decodeInFlight.has(targetId);
     const keepId = (canJoinDecode || canJoinRender) ? targetId : undefined;
     this.cancelBatchPreload(keepId);
+    this.cancelActiveHydration();
     this.clearTransientMessageTimer();
     this.stopPreview(false);
     this.cancelRawPredecode();
@@ -2495,16 +3682,44 @@ struct Index {
     if (cachedHit) {
       this.photoCache.delete(targetId);
       this.photoCacheLru.remove(targetId);
-      if (!stashedPrev && this.stagePhotoId !== targetId) {
-        this.releaseStageMaps();
+      const canUseCached = isFinalLayerReady(item, this.snapshotForCachedEntry(cachedHit), this.expectedKeysForItem(item)) ||
+        (!!cachedHit.original && (!!cachedHit.input || (!cachedHit.linear && cachedHit.rawRotation === 0)));
+      if (canUseCached) {
+        if (!stashedPrev && this.stagePhotoId !== targetId) {
+          this.releaseStageMaps();
+        }
+        await this.restoreCachedBatchItem(index, item, cachedHit, stashedPrev, revision, noticeAfterLoad, startedAt);
+        return;
       }
-      await this.restoreCachedBatchItem(index, item, cachedHit, stashedPrev, revision, noticeAfterLoad, startedAt);
-      return;
+      this.releaseOrDeferCachedEntry(targetId, cachedHit);
     }
 
-    // Stash previous active stage (if valid) before leaving it; otherwise release cleanly.
+    // Fast path 1b: disk preview cache hit (~18 ms JPEG decode, zero re-render / zero "正在导入" flash).
+    const diskHit = this.diskPreviewCache.get(targetId);
+    if (diskHit) {
+      const expected = this.expectedKeysForItem(item);
+      if (isFinalLayerReady(item, this.snapshotForDiskEntry(diskHit), expected)) {
+        const hydrated = await this.loadDiskCachedEntry(diskHit);
+        if (!this.currentImport(revision)) {
+          if (hydrated) this.releaseCachedEntry(hydrated);
+          return;
+        }
+        if (hydrated) {
+          if (!stashedPrev && this.stagePhotoId !== targetId) {
+            this.releaseStageMaps();
+          }
+          await this.restoreCachedBatchItem(index, item, hydrated, stashedPrev, revision, noticeAfterLoad, startedAt);
+          return;
+        }
+      }
+      this.removeDiskCacheEntry(targetId);
+    }
+
+    // Stash previous active stage (compacted if ready) before leaving it; otherwise release cleanly.
     if (stashedPrev) {
       this.detachStageWithoutRelease();
+      const prevItem = this.batchItems.find((e: BatchPhotoState) => e.id === stashedPrev.id);
+      if (prevItem) this.compactCachedEntry(stashedPrev, prevItem);
       this.stashEntryIntoCache(stashedPrev, targetId);
     } else {
       this.releaseStageMaps();
@@ -2748,7 +3963,16 @@ struct Index {
 
   private async reloadActiveStateFromItem(): Promise<void> {
     const active = this.activeItem();
-    if (!active || !this.original) return;
+    if (!active || !this.hasStagePhoto()) return;
+    const targetId = active.id;
+    if (!this.original || (hasBatchMaterials(active) && !this.input)) {
+      const ok = await this.ensureActiveStageHydrated({
+        needInput: hasBatchMaterials(active),
+        needOriginal: true
+      });
+      if (!ok || !this.editorActive || this.stagePhotoId !== targetId) return;
+    }
+    if (!this.original) return;
     this.stopPreview(false);
     this.toneVersion++;
     this.toneDragging = false;
@@ -2814,9 +4038,14 @@ struct Index {
     }
   }
 
-  private resetBatchItem(index: number): void {
+  private async resetBatchItem(index: number): Promise<void> {
     const item = this.batchItems[index];
     if (!item) return;
+    if (index === this.activeIndex && !this.original && this.hasStagePhoto()) {
+      const targetId = item.id;
+      const ok = await this.ensureActiveStageHydrated({ needOriginal: true });
+      if (!ok || !this.editorActive || this.stagePhotoId !== targetId) return;
+    }
     resetBatchPhoto(item, DEFAULT_PAPER);
     this.invalidateLookThumb(item.id);
     this.invalidateCachedDerived(item.id, true, true, true, true);
@@ -2835,7 +4064,7 @@ struct Index {
       oldCroppedToned?.release();
       this.resetBorder();
       this.resetGeometry();
-      this.clearMaterials(false);
+      void this.clearMaterials(false);
       this.dirty = false;
       this.borderSourceRevision++;
     }
@@ -2872,6 +4101,8 @@ struct Index {
     this.previousActiveIndex = -1;
     this.browseDirection = 0;
     this.recentPhotoId = '';
+    this.filmstripVisibleRange = undefined;
+    this.overviewVisibleRange = undefined;
     this.activeIndex = nextIdx;
     this.bumpBatch();
     if (activeRemoved) void this.loadActiveBatchItem(nextIdx);
@@ -2896,14 +4127,24 @@ struct Index {
 
   private async process(markDirty: boolean = true): Promise<void> {
     this.cancelBatchPreload();
+    this.cancelActiveDerivedHydration();
     this.version++;
     nativeEngine.cancelOperation(this.previewOperation);
-    if (!this.input || !this.hasMaterials()) return;
+    if (!this.hasStagePhoto() || !this.hasMaterials()) return;
     this.matched = false;
     this.rendering = true;
     this.message = '正在冲印';
     if (this.renderInFlight) return;
     this.renderInFlight = true;
+    if (!this.input) {
+      const ok = await this.ensureActiveStageHydrated({ needInput: true, needOriginal: true });
+      if (!ok || !this.editorActive || !this.rendering || !this.input || !this.hasMaterials()) {
+        this.renderInFlight = false;
+        this.rendering = false;
+        if (this.message === '正在冲印') this.message = '';
+        return;
+      }
+    }
     while (this.editorActive && this.rendering && this.input && this.hasMaterials()) {
       const version = this.version;
       const sentValues = this.values.slice();
@@ -2993,7 +4234,7 @@ struct Index {
     }
     this.renderInFlight = false;
     this.rendering = false;
-    if (!this.input || !this.editorActive) this.releaseNativeResources();
+    if (!this.hasStagePhoto() || !this.editorActive) this.releaseNativeResources();
     else if (this.isBatch() && this.matched && !this.busy) this.scheduleBatchPreload(260);
   }
 
@@ -3013,6 +4254,16 @@ struct Index {
   private async processTone(markDirty: boolean = true, duringDrag: boolean = false): Promise<void> {
     this.cancelBatchPreload();
     this.toneVersion++;
+    const targetId = this.stagePhotoId;
+    if (!this.untonedFull() && this.hasStagePhoto()) {
+      const needPreview = this.hasMaterials() && !this.preview;
+      const ok = await this.ensureActiveStageHydrated({
+        needInput: needPreview,
+        needOriginal: true,
+        needPreview: needPreview
+      });
+      if (!ok || !this.editorActive || this.stagePhotoId !== targetId) return;
+    }
     const source = this.untonedFull();
     if (!source) return;
     if (!hasToneAdjustments(this.tone)) {
@@ -3024,8 +4275,10 @@ struct Index {
       this.stageToneKey = '';
       oldToned?.release();
       oldCroppedToned?.release();
-      if (this.borderId && this.original) {
-        this.replaceFrame(this.borderBase() ?? this.original, this.effectiveFull() ?? this.original, this.goodFilm);
+      if (this.borderId && (this.borderBase() || this.original)) {
+        const base = this.borderBase() ?? this.original!;
+        const full = this.effectiveFull() ?? this.original!;
+        this.replaceFrame(base, full, this.goodFilm);
       }
       this.borderSourceRevision++;
       const active = this.activeItem();
@@ -3061,8 +4314,10 @@ struct Index {
           this.stageToneKey = '';
           oldToned?.release();
           oldCroppedToned?.release();
-          if (this.borderId && this.original) {
-            this.replaceFrame(this.borderBase() ?? this.original, this.effectiveFull() ?? this.original, this.goodFilm);
+          if (this.borderId && (this.borderBase() || this.original)) {
+            const base = this.borderBase() ?? this.original!;
+            const full = this.effectiveFull() ?? this.original!;
+            this.replaceFrame(base, full, this.goodFilm);
           }
           this.borderSourceRevision++;
           if (!duringDrag) this.updateActiveLookThumb();
@@ -3128,14 +4383,16 @@ struct Index {
   private wordmarkSoftHaptic: boolean = false;
 
   private pulseWordmarkHaptic(): void {
-    if (this.wordmarkSoftHaptic) {
-      vibrator.startVibration(
-        { type: 'preset', effectId: vibrator.HapticFeedback.EFFECT_SOFT, count: 1 },
-        { usage: 'touch' }
-      ).catch(() => {});
-    } else {
-      vibrator.startVibration({ type: 'time', duration: 10 }, { usage: 'touch' }).catch(() => {});
-    }
+    try {
+      if (this.wordmarkSoftHaptic) {
+        vibrator.startVibration(
+          { type: 'preset', effectId: vibrator.HapticFeedback.EFFECT_SOFT, count: 1 },
+          { usage: 'touch' }
+        ).catch(() => {});
+      } else {
+        vibrator.startVibration({ type: 'time', duration: 10 }, { usage: 'touch' }).catch(() => {});
+      }
+    } catch (_) {}
   }
 
   private wordmarkLabColor(): string {
@@ -3164,9 +4421,11 @@ struct Index {
   private startWordmarkHold(x: number, y: number): void {
     if (this.exportModalOpen || this.cropOpen || this.syncSheetOpen) return;
     this.cancelWordmarkHold();
-    vibrator.isSupportEffect(vibrator.HapticFeedback.EFFECT_SOFT).then((ok: boolean) => {
-      this.wordmarkSoftHaptic = ok;
-    }).catch(() => {});
+    try {
+      vibrator.isSupportEffect(vibrator.HapticFeedback.EFFECT_SOFT).then((ok: boolean) => {
+        this.wordmarkSoftHaptic = ok;
+      }).catch(() => {});
+    } catch (_) {}
     this.wordmarkHoldStartMs = Date.now();
     this.wordmarkHoldOriginX = x;
     this.wordmarkHoldOriginY = y;
@@ -3185,7 +4444,11 @@ struct Index {
       if (shouldTriggerWordmarkCredits(elapsed, false)) {
         this.cancelWordmarkHold();
         this.pulseWordmarkHaptic();
-        this.getUIContext().getRouter().pushUrl({ url: 'pages/Credits' }).catch(() => {});
+        this.clearCreditsTransitionTimer();
+        this.creditsTransition = true;
+        this.getUIContext().getRouter().pushUrl({ url: 'pages/Credits' }).catch(() => {
+          this.creditsTransition = false;
+        });
       }
     }, 40);
   }
@@ -3240,7 +4503,7 @@ struct Index {
   }
 
   private updateMaterialOrderHint(): void {
-    const expanded = !!this.original && (this.panel === 2 || this.wide());
+    const expanded = this.hasStagePhoto() && (this.panel === 2 || this.wide());
     if (!expanded || this.tab !== BORDER_TAB) {
       this.showBorderOrderHint = false;
     } else if (!this.borderOrderHintSeen) {
@@ -3305,6 +4568,18 @@ struct Index {
     this.hideFan();
     this.tab = index;
     this.updateMaterialOrderHint();
+    if (this.hasStagePhoto() && (index === BORDER_TAB || index === ADJUST_TAB)) {
+      const needPreview = this.hasMaterials() && !this.preview;
+      const needTone = index === BORDER_TAB && hasToneAdjustments(this.tone) && !this.tonedFull;
+      if (!this.original || needPreview || needTone) {
+        void this.ensureActiveStageHydrated({
+          needInput: needPreview,
+          needOriginal: true,
+          needPreview: needPreview,
+          needTone: needTone
+        }, true);
+      }
+    }
   }
   private leaveDialog: CustomDialogController = new CustomDialogController({
     builder: LeaveEditorDialog({
@@ -3390,6 +4665,7 @@ struct Index {
     this.clearTransientMessageTimer();
     this.hideFan();
     this.cancelRawPredecode();
+    this.cancelActiveHydration();
     this.stopImport();
     this.stopPreview(false);
     this.releaseNativeResources();
@@ -3402,6 +4678,8 @@ struct Index {
     this.previousActiveIndex = -1;
     this.browseDirection = 0;
     this.recentPhotoId = '';
+    this.filmstripVisibleRange = undefined;
+    this.overviewVisibleRange = undefined;
     this.syncAll = true;
     this.overviewOpen = false;
     this.syncSheetOpen = false;
@@ -3433,7 +4711,7 @@ struct Index {
     this.reviewTimer = setTimeout(() => {
       this.reviewTimer = -1;
       if (!this.editorActive || !AppStorage.get<boolean>('appInForeground') || this.busy ||
-        this.original || this.batchItems.length > 0 || this.importing || this.choosingPhoto ||
+        this.hasStagePhoto() || this.batchItems.length > 0 || this.importing || this.choosingPhoto ||
         AppStorage.get<boolean>('releaseNotesDialogOpen') === true) return;
       AppReviewService.requestIfEligible(this.getUIContext().getHostContext() as common.UIAbilityContext);
     }, 650);
@@ -3446,11 +4724,12 @@ struct Index {
         this.cancelBatchExport();
       } else {
         this.exportModalOpen = false;
+        if (this.editorActive && this.isBatch()) this.scheduleBatchPreload(260);
       }
       return true;
     }
     if (this.syncSheetOpen) { this.syncSheetOpen = false; return true; }
-    if (this.overviewOpen) { this.overviewOpen = false; return true; }
+    if (this.overviewOpen) { this.setOverviewOpen(false); return true; }
     if (this.choosingPhoto) { this.cancelPhoto(); return true; }
     if (this.cropOpen) { this.cropOpen = false; return true; }
     if (this.framingOpen) { this.framingOpen = false; return true; }
@@ -3467,7 +4746,7 @@ struct Index {
       return true;
     }
     if (this.busy) return false;
-    if (!this.original && this.batchItems.length === 0) return false;
+    if (!this.hasStagePhoto() && this.batchItems.length === 0) return false;
     if (!this.wide() && this.panel === 2) { this.snapPanel(1); return true; }
     if (countUnsavedPhotos(this.batchItems) > 0 || this.dirty || !this.matched) this.leaveDialog.open();
     else this.closePhoto();
@@ -3500,7 +4779,7 @@ struct Index {
   }
 
   private rawSaveHint(): string {
-    if (this.isBatch() || !this.original || !this.linear || this.hasMaterials()) return '';
+    if (this.isBatch() || !this.hasStagePhoto() || !this.linear || this.hasMaterials()) return '';
     if (!this.film && !this.paper) return '保存 RAW 前请先选择胶片和相纸';
     return this.film ? '保存 RAW 前请先选择相纸' : '保存 RAW 前请先选择胶片';
   }
@@ -3513,6 +4792,7 @@ struct Index {
   private async save(): Promise<void> {
     if (!this.canSave()) return;
     this.cancelBatchPreload();
+    this.evictAllInactivePhotoCache();
     if (this.predecodeTimer !== -1) {
       clearTimeout(this.predecodeTimer);
       this.predecodeTimer = -1;
@@ -3614,6 +4894,7 @@ struct Index {
       }
       framed?.release(); print?.release(); overlay?.release();
       if (!this.editorActive) this.releaseNativeResources();
+      else if (this.isBatch()) this.scheduleBatchPreload(260);
     }
   }
 
@@ -3934,7 +5215,12 @@ struct Index {
             .onActionUpdate(e => { this.zoomTo(this.pinchStart * e.scale); }),
           PanGesture().onActionStart(() => { this.panX = this.dx; this.panY = this.dy; })
             .onActionUpdate(e => { this.move(this.panX + e.offsetX, this.panY + e.offsetY); }),
-          LongPressGesture().onAction(() => { this.compare = true; }).onActionEnd(() => { this.compare = false; })
+          LongPressGesture().onAction(() => {
+            this.compare = true;
+            if (!this.original || (this.hasGeometry() && !this.croppedOriginal)) {
+              void this.ensureActiveStageHydrated({ needOriginal: true });
+            }
+          }).onActionEnd(() => { this.compare = false; })
             .onActionCancel(() => { this.compare = false; }),
           TapGesture({count: 2}).onAction(() => { this.zoomTo(this.zoom > 1 ? 1 : 2); })
         ))
@@ -3960,19 +5246,18 @@ struct Index {
           .backgroundColor('#AD252425').accessibilityText(this.canAdjustFraming() ? '调整边框取景' : '裁切与旋转')
           .enabled(!this.busy)
           .onClick(() => {
-            this.cancelBatchPreload();
-            this.stopPreview(true);
-            this.borderRequest++;
-            this.borderLoading = false;
-            this.compare = false;
-            if (this.canAdjustFraming()) this.framingOpen = true;
-            else this.cropOpen = true;
+            void this.openGeometryEditor(this.canAdjustFraming());
           })
         Button({type: ButtonType.Normal}) {
           Image($r('app.media.compare_icon')).width(16).height(16)
         }.width(36).height(36).borderRadius(CORNER_RADIUS).backgroundColor(this.compare ? '#B86A512F' : '#AD252425')
           .accessibilityText('按住查看原图，松开查看成片').onTouch(e => {
-            if (e.type === TouchType.Down) this.compare = true;
+            if (e.type === TouchType.Down) {
+              this.compare = true;
+              if (!this.original || (this.hasGeometry() && !this.croppedOriginal)) {
+                void this.ensureActiveStageHydrated({ needOriginal: true });
+              }
+            }
             if (e.type === TouchType.Up || e.type === TouchType.Cancel) this.compare = false;
           })
       }.margin(10)
@@ -3981,9 +5266,15 @@ struct Index {
 
   private hasMaterials(): boolean { return this.film.length > 0 && this.paper.length > 0; }
 
-  private clearMaterials(syncOthers: boolean = true): void {
+  private async clearMaterials(syncOthers: boolean = true): Promise<void> {
     this.cancelBatchPreload();
+    this.cancelActiveDerivedHydration();
     this.stopPreview(false);
+    if (!this.original && this.hasStagePhoto()) {
+      const targetId = this.stagePhotoId;
+      const ok = await this.ensureActiveStageHydrated({ needOriginal: true });
+      if (!ok || !this.editorActive || this.stagePhotoId !== targetId) return;
+    }
     this.film = ''; this.paper = ''; this.lastColorPaper = DEFAULT_PAPER;
     this.values = [0, 1, 1, 1];
     const preview = this.preview, cropped = this.croppedPreview;
@@ -4043,8 +5334,8 @@ struct Index {
   }
 
   private pick(stock: Stock): void {
-    if (this.busy || !this.input) return;
-    if (!stock.id) { this.clearMaterials(true); return; }
+    if (this.busy || !this.hasStagePhoto()) return;
+    if (!stock.id) { void this.clearMaterials(true); return; }
     if (this.selected(stock)) return;
     this.cancelBatchPreload();
     const active = this.activeItem();
@@ -4222,7 +5513,7 @@ struct Index {
         }
         return GestureJudgeResult.CONTINUE;
       })
-      .accessibilityText(this.toneLabels[toneIndex]).enabled(!!this.original)
+      .accessibilityText(this.toneLabels[toneIndex]).enabled(this.hasStagePhoto())
       .onChange((v, mode) => this.adjustTone(toneIndex, v, mode))
   }
 
@@ -4268,8 +5559,16 @@ struct Index {
   }
 
   private adjustTone(toneIndex: number, value: number, mode: SliderChangeMode): void {
-    if (!this.original) return;
+    if (!this.hasStagePhoto()) return;
     this.cancelBatchPreload();
+    if (mode === SliderChangeMode.Begin && !this.untonedFull()) {
+      const needPreview = this.hasMaterials() && !this.preview;
+      void this.ensureActiveStageHydrated({
+        needInput: needPreview,
+        needOriginal: true,
+        needPreview: needPreview
+      });
+    }
     const next = normalizeToneValue(value);
     if (this.tone[toneIndex] !== next) {
       const updated = this.tone.slice();
@@ -4304,7 +5603,7 @@ struct Index {
   }
 
   private resetTone(toneIndex: number): void {
-    if (!this.original) return;
+    if (!this.hasStagePhoto()) return;
     this.cancelBatchPreload();
     this.toneDragging = false;
     const updated = this.tone.slice();
@@ -4359,8 +5658,8 @@ struct Index {
         Image($r('app.media.reset_icon')).width(15).height(15)
       }.id('adjust-reset-' + this.toneIds[toneIndex]).height(32).width(32).backgroundColor('#302E2D').borderRadius(CORNER_RADIUS)
         .accessibilityText('复位' + this.toneLabels[toneIndex]).onClick(() => this.resetTone(toneIndex))
-    }.height(44).width('100%').margin({top: 4, bottom: 4}).enabled(!!this.original)
-      .opacity(this.original ? 1 : 0.45)
+    }.height(44).width('100%').margin({top: 4, bottom: 4}).enabled(this.hasStagePhoto())
+      .opacity(this.hasStagePhoto() ? 1 : 0.45)
   }
 
   @Builder
@@ -4759,13 +6058,15 @@ struct Index {
             const stock = this.films.find((s: Stock) => s.id === id);
             return stock ? this.shortName(stock) : id;
           },
-          onClose: () => { this.overviewOpen = false; },
+          onClose: () => { this.setOverviewOpen(false); },
           onJumpToItem: (index: number) => {
             this.overviewOpen = false;
+            this.overviewVisibleRange = undefined;
             void this.switchToPhoto(index);
           },
           onAddMore: () => {
             this.overviewOpen = false;
+            this.overviewVisibleRange = undefined;
             this.choosePhoto(undefined, true);
           },
           onSyncToSelected: (selectedIndices: number[]) => {
@@ -4776,6 +6077,9 @@ struct Index {
           },
           onExportSelected: (selectedIndices: number[]) => {
             this.openExportConfirm(selectedIndices);
+          },
+          onVisibleRangeChange: (start: number, end: number) => {
+            this.updateOverviewVisibleRange(start, end);
           }
         })
       } else if (this.framingOpen && this.original) {
@@ -4839,7 +6143,7 @@ struct Index {
               for (let i = 0; i < this.batchItems.length; i++) all.push(i);
               this.openExportConfirm(all);
             })
-        } else if (this.original) {
+        } else if (this.hasStagePhoto()) {
           SaveButton({icon: SaveIconStyle.LINES, text: SaveDescription.SAVE, buttonType: ButtonType.Normal})
             .width(78).height(34).borderRadius(CORNER_RADIUS).backgroundColor('#EFBD70')
             .iconSize(16).iconColor('#32271D').fontSize(14).fontColor('#32271D').textIconSpace(6)
@@ -4863,7 +6167,7 @@ struct Index {
             Stack({alignContent: Alignment.Center}) {
               DevelopingFilm({prominent: true, label: '正在导入'})
             }.width('100%').layoutWeight(1).backgroundColor('#000000')
-          } else if (this.original) { this.photo() }
+          } else if (this.hasStagePhoto()) { this.photo() }
           else if (this.batchItems.length > 0) {
             Stack({alignContent: Alignment.Center}) {
               Text('当前照片无法读取，可切换其他照片或移出本组').fontSize(14).fontColor('#E58C5A')
@@ -4897,15 +6201,18 @@ struct Index {
               disabled: !!this.exportAttempt || this.exportModalOpen,
               getThumb: (id: string) => this.getItemThumb(id),
               onSelect: (index: number) => { void this.switchToPhoto(index); },
-              onOpenOverview: () => { this.overviewOpen = true; },
+              onOpenOverview: () => { this.setOverviewOpen(true); },
               onAddMore: () => { this.choosePhoto(undefined, true); },
               onOpenSyncSheet: (sourceIndex: number) => { this.openSyncSheet(sourceIndex); },
-              onResetItem: (index: number) => { this.resetBatchItem(index); },
-              onRemoveItem: (index: number) => { this.removeBatchItems([index]); }
+              onResetItem: (index: number) => { void this.resetBatchItem(index); },
+              onRemoveItem: (index: number) => { this.removeBatchItems([index]); },
+              onVisibleRangeChange: (start: number, end: number) => {
+                this.updateFilmstripVisibleRange(start, end);
+              }
             }).margin(this.wide() ? { top: 8, right: 10 } : { left: 10, right: 10, top: 6, bottom: 6 })
           }
         }.layoutWeight(1).width('100%').height('100%')
-        if (this.original || this.batchItems.length > 0) {
+        if (this.hasStagePhoto() || this.batchItems.length > 0) {
           if (this.wide()) { this.sidePanel() } else { this.bottomPanel() }
         }
       }.width('100%').layoutWeight(1)
@@ -4919,8 +6226,8 @@ struct Index {
       }).backgroundColor('#171819')
       .padding({top: this.topInset + 'px', left: this.leftInset + 'px', right: this.rightInset + 'px',
         bottom: !this.choosingPhoto && !this.cropOpen && !this.framingOpen && !this.overviewOpen &&
-          (!!this.original || this.batchItems.length > 0) && !this.wide() ? 0 : this.bottomInset + 'px'})
-      AppUpdates({ready: !this.busy && !this.rendering && !this.original && this.batchItems.length === 0 && !this.choosingPhoto && !!this.assets})
+          (this.hasStagePhoto() || this.batchItems.length > 0) && !this.wide() ? 0 : this.bottomInset + 'px'})
+      AppUpdates({ready: !this.busy && !this.rendering && !this.hasStagePhoto() && this.batchItems.length === 0 && !this.choosingPhoto && !!this.assets})
       if (this.syncSheetOpen && this.batchItems[this.syncSourceIndex]) {
         BatchSyncSheet({
           sourceIndex: this.syncSourceIndex,
@@ -4971,6 +6278,7 @@ struct Index {
           onClose: () => {
             if (this.exportModalState === 'confirm' || this.exportModalState === 'done') {
               this.exportModalOpen = false;
+              if (this.editorActive && this.isBatch()) this.scheduleBatchPreload(260);
             }
           }
         })

@@ -250,7 +250,7 @@
      Image blurred;
      if (!gaussian(img, sigma, blurred, error, truncate)) return false;
      const double a[3] = {1.0, 1.0, 1.0};
-@@ -238,14 +262,142 @@
+@@ -238,14 +262,147 @@
  
  bool Blur::mixture(const Image& img, const std::vector<Component>& components, Image& out,
                     std::string& error, double truncate) {
@@ -345,16 +345,21 @@
 +            }
 +        }
 +        if (!have_acc) { error = "blur mixture with no components"; return false; }
++        small_T = Image{};
++        small = Image{};
++        if (!gpu_->flush(error)) return false;
 +        const uint32_t act_u[3] = {1u, 1u, 1u};
 +        const float ones[3] = {1.0f, 1.0f, 1.0f};
 +        gpu::BufferRef act_buf = gpu_->upload_u32(act_u, 3, error);
 +        gpu::BufferRef wt_buf = gpu_->upload(ones, sizeof ones, error);
 +        if (!act_buf || !wt_buf) return false;
-+        if (!alloc_like(img, out, error)) return false;
++        if (!(out.buf && out.h == img.h && out.w == img.w && out.c == img.c)) {
++            if (!alloc_like(img, out, error)) return false;
++        }
 +        const uint32_t meta[5] = {acc.h, acc.w, img.h, img.w, 0u};
 +        return gpu_->dispatch("spk_zoom_acc",
-+                              {gpu::Arg::buf(acc.buf), gpu::Arg::buf(img.buf),
-+                               gpu::Arg::buf(img.buf), gpu::Arg::buf(act_buf),
++                              {gpu::Arg::buf(acc.buf), gpu::Arg::buf(acc.buf),
++                               gpu::Arg::buf(acc.buf), gpu::Arg::buf(act_buf),
 +                               gpu::Arg::buf(wt_buf), gpu::Arg::inline_bytes(meta, 5),
 +                               gpu::Arg::buf(out.buf)},
 +                              img.pixels(), error);
@@ -395,7 +400,7 @@
                  const double a[3] = {0.0, 0.0, 0.0};
                  if (!lincomb(img, img, a, comp.weight, acc, error)) return false;
              } else {
-@@ -253,18 +405,24 @@
+@@ -253,18 +410,24 @@
                  zero.h = img.h; zero.w = img.w; zero.c = img.c;
                  zero.buf = gpu_->alloc_zeroed(img.bytes(), error);
                  if (!zero.buf) return false;
@@ -426,3 +431,25 @@
          if (!gpu_->flush(error)) return false;
      }
      if (!have_acc) { error = "blur mixture with no components"; return false; }
+@@ -279,7 +442,9 @@
+     gpu::BufferRef ab = gpu_->upload(af, sizeof af, error);
+     gpu::BufferRef bb = gpu_->upload(bf, sizeof bf, error);
+     if (!ab || !bb) return false;
+-    if (!alloc_like(x, out, error)) return false;
++    if (!(out.buf && out.h == x.h && out.w == x.w && out.c == x.c)) {
++        if (!alloc_like(x, out, error)) return false;
++    }
+     const uint32_t n[1] = {uint32_t(x.elements())};
+     return gpu_->dispatch("spk_lincomb3",
+                           {gpu::Arg::buf(x.buf), gpu::Arg::buf(y.buf), gpu::Arg::buf(ab),
+@@ -293,7 +458,9 @@
+     gpu::BufferRef sb = gpu_->upload(sf, sizeof sf, error);
+     gpu::BufferRef tb = gpu_->upload(tf, sizeof tf, error);
+     if (!sb || !tb) return false;
+-    if (!alloc_like(x, out, error)) return false;
++    if (!(out.buf && out.h == x.h && out.w == x.w && out.c == x.c)) {
++        if (!alloc_like(x, out, error)) return false;
++    }
+     const uint32_t n[1] = {uint32_t(x.elements())};
+     return gpu_->dispatch("spk_affine3",
+                           {gpu::Arg::buf(x.buf), gpu::Arg::buf(sb), gpu::Arg::buf(tb),

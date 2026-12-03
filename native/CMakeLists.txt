@@ -48,7 +48,7 @@ execute_process(COMMAND patch -s -o "${mobile_backend}" -i "${display_patch}" "$
 get_target_property(engine_sources spektralab_engine SOURCES)
 list(REMOVE_ITEM engine_sources src/gpu/vulkan_gpu.cpp)
 set_property(TARGET spektralab_engine PROPERTY SOURCES ${engine_sources} "${mobile_backend}")
-target_include_directories(spektralab_engine PRIVATE "${SPEKTRALAB_SOURCE_DIR}/engine/src/gpu")
+target_include_directories(spektralab_engine PRIVATE "${SPEKTRALAB_SOURCE_DIR}/engine/src/gpu" "${CMAKE_CURRENT_SOURCE_DIR}")
 
 # Apply mobile pipeline optimizations to build-tree copies of blur.cpp, engine.cpp, and pipeline.cpp.
 set(blur_src "${SPEKTRALAB_SOURCE_DIR}/engine/src/pipeline/blur.cpp")

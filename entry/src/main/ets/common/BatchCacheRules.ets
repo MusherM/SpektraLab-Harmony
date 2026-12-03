@@ -2,17 +2,40 @@ import type { BorderFraming } from './BorderFraming';
 import type { PhotoGeometry } from './PhotoGeometry';
 import type { BatchPhotoState } from './BatchRules';
 
-export const BATCH_STAGE_CACHE_MAX_ITEMS: number = 8;
-export const BATCH_STAGE_CACHE_MAX_BYTES: number = 160 * 1024 * 1024;
-export const BORDER_OVERLAY_CACHE_MAX_ITEMS: number = 6;
-export const BATCH_PRELOAD_MAX_AHEAD: number = 3;
-export const BATCH_PRECOMPUTE_PHOTO_DECODE_CONCURRENCY: number = 2;
+export const BATCH_STAGE_CACHE_MAX_ITEMS: number = 2;
+export const BATCH_STAGE_CACHE_MAX_BYTES: number = 48 * 1024 * 1024;
+export const BORDER_OVERLAY_CACHE_MAX_ITEMS: number = 4;
+export const BATCH_PRELOAD_MAX_AHEAD: number = 19;
+export const BATCH_HOT_PIN_WINDOW: number = 1;
+export const BATCH_HOT_RAM_CACHE_COUNT: number = 1;
+export const BATCH_PRECOMPUTE_MAX_UNCOMPACTED: number = 1;
+export const BATCH_PRECOMPUTE_RAW_MAX_UNCOMPACTED: number = 1;
+export const BATCH_PRECOMPUTE_PHOTO_DECODE_CONCURRENCY: number = 1;
 export const BATCH_PRECOMPUTE_RAW_DECODE_CONCURRENCY: number = 1;
 export const BATCH_PRECOMPUTE_RENDER_CONCURRENCY: number = 1;
-export const BATCH_PRECOMPUTE_POSTPROCESS_CONCURRENCY: number = 2;
+export const BATCH_PRECOMPUTE_POSTPROCESS_CONCURRENCY: number = 1;
 
 export type BrowseDirection = -1 | 0 | 1;
 export type PrecomputeStage = 'decode' | 'render' | 'postprocess';
+export type PrecomputeOrderMode = 'editor' | 'overview';
+export type FinalCacheLayer =
+  | 'original'
+  | 'croppedOriginal'
+  | 'preview'
+  | 'croppedPreview'
+  | 'tonedFull'
+  | 'croppedToned'
+  | 'framed';
+
+export interface VisibleIndexRange {
+  start: number;
+  end: number;
+}
+
+export interface PrecomputeOrderContext {
+  mode?: PrecomputeOrderMode;
+  visibleRange?: VisibleIndexRange;
+}
 
 export interface ExpectedPhotoCacheKeys {
   geometryKey: string;
@@ -24,6 +47,8 @@ export interface ExpectedPhotoCacheKeys {
 }
 
 export interface CachedPhotoKeysSnapshot {
+  hasInput?: boolean;
+  hasOriginal?: boolean;
   croppedOriginalKey: string;
   hasPreview: boolean;
   previewKey: string;
@@ -119,6 +144,72 @@ export function computeExpectedCacheKeys(
   };
 }
 
+export function resolveFinalCacheLayer(expected: ExpectedPhotoCacheKeys): FinalCacheLayer {
+  if (expected.framedKey) return 'framed';
+  const geomIsFull = expected.geometryKey === 'full';
+  if (expected.tonedFullKey) return geomIsFull ? 'tonedFull' : 'croppedToned';
+  if (expected.renderKey) return geomIsFull ? 'preview' : 'croppedPreview';
+  return geomIsFull ? 'original' : 'croppedOriginal';
+}
+
+export function isFinalLayerReady(
+  item: BatchPhotoState,
+  snapshot: CachedPhotoKeysSnapshot,
+  expected: ExpectedPhotoCacheKeys
+): boolean {
+  if (item.pendingCropRatio.length > 0) return false;
+  const layer = resolveFinalCacheLayer(expected);
+  switch (layer) {
+    case 'framed':
+      return snapshot.hasFramed && snapshot.framedKey === expected.framedKey;
+    case 'croppedToned':
+      return snapshot.croppedTonedKey === (expected.tonedFullKey + '|' + expected.geometryKey);
+    case 'tonedFull':
+      return snapshot.hasTonedFull && snapshot.tonedFullKey === expected.tonedFullKey;
+    case 'croppedPreview':
+      return snapshot.croppedPreviewKey === (expected.renderKey + '|' + expected.geometryKey);
+    case 'preview':
+      return snapshot.hasPreview && snapshot.previewKey === expected.renderKey;
+    case 'croppedOriginal':
+      return snapshot.croppedOriginalKey === expected.geometryKey;
+    case 'original':
+      return snapshot.hasOriginal !== false;
+  }
+}
+
+export function isSnapshotCompacted(
+  snapshot: CachedPhotoKeysSnapshot,
+  expected: ExpectedPhotoCacheKeys
+): boolean {
+  if (snapshot.hasInput !== false) return false;
+  const pixelMapCount =
+    (snapshot.hasOriginal !== false ? 1 : 0) +
+    (snapshot.croppedOriginalKey ? 1 : 0) +
+    (snapshot.hasPreview ? 1 : 0) +
+    (snapshot.croppedPreviewKey ? 1 : 0) +
+    (snapshot.hasTonedFull ? 1 : 0) +
+    (snapshot.croppedTonedKey ? 1 : 0) +
+    (snapshot.hasFramed ? 1 : 0);
+  if (pixelMapCount !== 1) return false;
+  const layer = resolveFinalCacheLayer(expected);
+  switch (layer) {
+    case 'framed':
+      return snapshot.hasFramed && snapshot.framedKey === expected.framedKey;
+    case 'croppedToned':
+      return snapshot.croppedTonedKey === (expected.tonedFullKey + '|' + expected.geometryKey);
+    case 'tonedFull':
+      return snapshot.hasTonedFull && snapshot.tonedFullKey === expected.tonedFullKey;
+    case 'croppedPreview':
+      return snapshot.croppedPreviewKey === (expected.renderKey + '|' + expected.geometryKey);
+    case 'preview':
+      return snapshot.hasPreview && snapshot.previewKey === expected.renderKey;
+    case 'croppedOriginal':
+      return snapshot.croppedOriginalKey === expected.geometryKey;
+    case 'original':
+      return snapshot.hasOriginal !== false;
+  }
+}
+
 export function evaluatePhotoCacheReadiness(
   item: BatchPhotoState,
   snapshot: CachedPhotoKeysSnapshot | undefined,
@@ -133,19 +224,58 @@ export function evaluatePhotoCacheReadiness(
       framedReady: false
     };
   }
+  if (isFinalLayerReady(item, snapshot, expected)) {
+    return {
+      decoded: true,
+      geometryReady: true,
+      previewReady: true,
+      toneReady: true,
+      framedReady: true
+    };
+  }
+  const hasInput = snapshot.hasInput !== false;
+  const hasOriginal = snapshot.hasOriginal !== false;
+  const canRecoverJpgInput = !item.linear && item.rawRotation === 0 && hasOriginal;
   const hasPendingCrop = item.pendingCropRatio.length > 0;
   const geomIsFull = expected.geometryKey === 'full';
+
+  const toneAlreadySatisfied = expected.tonedFullKey.length > 0 &&
+    snapshot.hasTonedFull && snapshot.tonedFullKey === expected.tonedFullKey;
   const previewBaseReady = !expected.renderKey ||
+    toneAlreadySatisfied ||
     (snapshot.hasPreview && snapshot.previewKey === expected.renderKey);
-  const previewCropReady = !expected.renderKey || geomIsFull ||
-    snapshot.croppedPreviewKey === (expected.renderKey + '|' + expected.geometryKey);
-  const geometryReady = !hasPendingCrop &&
-    (geomIsFull || (snapshot.croppedOriginalKey === expected.geometryKey && previewCropReady));
-  const previewReady = previewBaseReady;
-  const toneBaseReady = !expected.tonedFullKey ||
-    (snapshot.hasTonedFull && snapshot.tonedFullKey === expected.tonedFullKey);
+
+  // If film rendering is required but neither input nor recoverable JPG original exists, re-decode first.
+  if (!previewBaseReady && !hasInput && !canRecoverJpgInput) {
+    return {
+      decoded: false,
+      geometryReady: false,
+      previewReady: false,
+      toneReady: false,
+      framedReady: false
+    };
+  }
+
+  // If no film render is needed and tone isn't already satisfied, postprocess needs original when no film preview exists.
+  if (previewBaseReady && !expected.renderKey && !toneAlreadySatisfied && !hasOriginal) {
+    return {
+      decoded: false,
+      geometryReady: false,
+      previewReady: false,
+      toneReady: false,
+      framedReady: false
+    };
+  }
+
+  const toneBaseReady = !expected.tonedFullKey || toneAlreadySatisfied;
   const toneCropReady = !expected.tonedFullKey || geomIsFull ||
     snapshot.croppedTonedKey === (expected.tonedFullKey + '|' + expected.geometryKey);
+  const previewCropReady = !expected.renderKey || expected.tonedFullKey.length > 0 || geomIsFull ||
+    snapshot.croppedPreviewKey === (expected.renderKey + '|' + expected.geometryKey);
+  const originalCropReady = expected.renderKey.length > 0 || expected.tonedFullKey.length > 0 || geomIsFull ||
+    snapshot.croppedOriginalKey === expected.geometryKey;
+  const geometryReady = !hasPendingCrop && originalCropReady && previewCropReady;
+  const previewReady = previewBaseReady;
   const toneReady = previewBaseReady && toneBaseReady && toneCropReady && !hasPendingCrop;
   const framedReady = !expected.framedKey ||
     (previewBaseReady && toneBaseReady && !hasPendingCrop && snapshot.hasFramed && snapshot.framedKey === expected.framedKey);
@@ -165,10 +295,17 @@ export function isPhotoFullyPrecomputed(readiness: PhotoCacheReadiness | undefin
 
 export function resolveBrowseDirection(previousIndex: number, currentIndex: number): BrowseDirection {
   if (previousIndex < 0 || currentIndex < 0 || previousIndex === currentIndex) return 0;
-  const delta = currentIndex - previousIndex;
-  if (delta === 1) return 1;
-  if (delta === -1) return -1;
-  return 0;
+  return currentIndex > previousIndex ? 1 : -1;
+}
+
+function clampVisibleRange(range: VisibleIndexRange | undefined, length: number): VisibleIndexRange | undefined {
+  if (!range || length <= 0) return undefined;
+  const maxIdx = length - 1;
+  const rawStart = Math.min(range.start, range.end);
+  const rawEnd = Math.max(range.start, range.end);
+  const start = Math.max(0, Math.min(maxIdx, Math.floor(rawStart)));
+  const end = Math.max(start, Math.min(maxIdx, Math.floor(rawEnd)));
+  return { start, end };
 }
 
 export function directionalNeighborIndices(
@@ -176,7 +313,8 @@ export function directionalNeighborIndices(
   activeIndex: number,
   direction: BrowseDirection,
   maxWindow: number = BATCH_PRELOAD_MAX_AHEAD,
-  isSkippable?: (index: number) => boolean
+  isSkippable?: (index: number) => boolean,
+  context?: PrecomputeOrderContext
 ): number[] {
   const result: number[] = [];
   if (length <= 1 || activeIndex < 0 || activeIndex >= length || maxWindow <= 0) {
@@ -191,34 +329,99 @@ export function directionalNeighborIndices(
     return result.length >= maxWindow;
   };
 
+  const mode: PrecomputeOrderMode = context?.mode ?? 'editor';
+  const visible = clampVisibleRange(context?.visibleRange, length);
+
+  if (mode === 'overview') {
+    // Overview contact sheet: follow natural left-to-right, top-to-bottom reading order in the visible grid first.
+    const start = visible ? visible.start : 0;
+    const end = visible ? visible.end : length - 1;
+    for (let idx = start; idx <= end; idx++) {
+      if (tryAdd(idx)) return result;
+    }
+    for (let idx = end + 1; idx < length; idx++) {
+      if (tryAdd(idx)) return result;
+    }
+    for (let idx = start - 1; idx >= 0; idx--) {
+      if (tryAdd(idx)) return result;
+    }
+    return result;
+  }
+
+  const isVisible = (idx: number): boolean => !!visible && idx >= visible.start && idx <= visible.end;
+
+  // Tier 1: protect immediate adjacent swipe neighbors, keeping forward/reverse tilt (+1,+2 before -1).
   if (direction === 1) {
-    // Forward momentum (e.g. i -> i+1): prioritize +1, +2, then back-fill -1, then expand outward.
     if (tryAdd(activeIndex + 1)) return result;
-    if (tryAdd(activeIndex + 2)) return result;
-    if (tryAdd(activeIndex - 1)) return result;
-    for (let delta = 3; delta < length && result.length < maxWindow; delta++) {
-      if (tryAdd(activeIndex + delta)) break;
-      if (tryAdd(activeIndex - (delta - 1))) break;
+    if (!visible || isVisible(activeIndex + 2)) {
+      if (tryAdd(activeIndex + 2)) return result;
     }
-    return result;
+    if (tryAdd(activeIndex - 1)) return result;
+  } else if (direction === -1) {
+    if (tryAdd(activeIndex - 1)) return result;
+    if (!visible || isVisible(activeIndex - 2)) {
+      if (tryAdd(activeIndex - 2)) return result;
+    }
+    if (tryAdd(activeIndex + 1)) return result;
+  } else {
+    if (tryAdd(activeIndex + 1)) return result;
+    if (tryAdd(activeIndex - 1)) return result;
   }
 
+  // Tier 2: prioritize thumbnails currently visible in the filmstrip viewport (gaze-first).
+  if (visible) {
+    if (direction === -1) {
+      for (let idx = Math.min(visible.end, activeIndex - 1); idx >= visible.start; idx--) {
+        if (tryAdd(idx)) return result;
+      }
+      for (let idx = Math.max(visible.start, activeIndex + 1); idx <= visible.end; idx++) {
+        if (tryAdd(idx)) return result;
+      }
+    } else if (direction === 1) {
+      for (let idx = Math.max(visible.start, activeIndex + 1); idx <= visible.end; idx++) {
+        if (tryAdd(idx)) return result;
+      }
+      if (activeIndex >= visible.start && activeIndex <= visible.end) {
+        for (let idx = Math.min(visible.end, activeIndex - 1); idx >= visible.start; idx--) {
+          if (tryAdd(idx)) return result;
+        }
+      } else {
+        for (let idx = visible.start; idx <= visible.end; idx++) {
+          if (tryAdd(idx)) return result;
+        }
+      }
+    } else {
+      if (activeIndex >= visible.start && activeIndex <= visible.end) {
+        for (let idx = activeIndex + 1; idx <= visible.end; idx++) {
+          if (tryAdd(idx)) return result;
+        }
+        for (let idx = activeIndex - 1; idx >= visible.start; idx--) {
+          if (tryAdd(idx)) return result;
+        }
+      } else {
+        for (let idx = visible.start; idx <= visible.end; idx++) {
+          if (tryAdd(idx)) return result;
+        }
+      }
+    }
+  }
+
+  // Tier 3: smooth directional sweep through remaining off-screen photos (no left-right zig-zagging).
   if (direction === -1) {
-    // Reverse momentum (e.g. i -> i-1): prioritize -1, -2, then back-fill +1, then expand outward.
-    if (tryAdd(activeIndex - 1)) return result;
-    if (tryAdd(activeIndex - 2)) return result;
-    if (tryAdd(activeIndex + 1)) return result;
-    for (let delta = 3; delta < length && result.length < maxWindow; delta++) {
-      if (tryAdd(activeIndex - delta)) break;
-      if (tryAdd(activeIndex + (delta - 1))) break;
+    for (let idx = activeIndex - 1; idx >= 0; idx--) {
+      if (tryAdd(idx)) return result;
+    }
+    for (let idx = activeIndex + 1; idx < length; idx++) {
+      if (tryAdd(idx)) return result;
     }
     return result;
   }
 
-  // Initial load or non-adjacent jump: default +1 -> -1 -> +2 -> -2 ...
-  for (let delta = 1; delta < length && result.length < maxWindow; delta++) {
-    if (tryAdd(activeIndex + delta)) break;
-    if (tryAdd(activeIndex - delta)) break;
+  for (let idx = activeIndex + 1; idx < length; idx++) {
+    if (tryAdd(idx)) return result;
+  }
+  for (let idx = activeIndex - 1; idx >= 0; idx--) {
+    if (tryAdd(idx)) return result;
   }
   return result;
 }
@@ -229,14 +432,16 @@ export function planPrecomputeCandidates(
   direction: BrowseDirection,
   readinessById: Map<string, PhotoCacheReadiness>,
   inFlightIds: Set<string>,
-  windowSize: number = BATCH_PRELOAD_MAX_AHEAD
+  windowSize: number = BATCH_PRELOAD_MAX_AHEAD,
+  context?: PrecomputeOrderContext
 ): PrecomputeCandidate[] {
   const neighbors = directionalNeighborIndices(
     items.length,
     activeIndex,
     direction,
     windowSize,
-    (index: number): boolean => items[index].failedLoad
+    (index: number): boolean => items[index].failedLoad,
+    context
   );
   const candidates: PrecomputeCandidate[] = [];
   for (const idx of neighbors) {

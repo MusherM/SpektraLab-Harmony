@@ -4,7 +4,7 @@
 
 ## 概览
 
-`editor_module.cpp` 定义了 `registerSpektraLab`。
+`editor_module.cpp` 定义了 `trim_idle_memory` 和 `registerSpektraLab`。
 
 该文件 导入了 `native/raw_decode.hpp`, `native/raw_display.hpp` 和 `native/render_quality.hpp`。 该文件 属于 版本发布资料 层，是该层的入口点。
 
@@ -12,6 +12,7 @@
 
 - `Cancelled`
   - `def Cancelled()`
+- `trim_idle_memory(spk_engine* engine)`
 - `RenderRegistration`
   - `def RenderRegistration(const std::shared_ptr<Operation>& operation, spk_session* session)`
   - `def ~RenderRegistration()`

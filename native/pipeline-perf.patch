@@ -6,7 +6,257 @@
  #include "timer.hpp"
  #include "halation_psf.hpp"
  #if !defined(__APPLE__) || defined(SPK_VULKAN_BACKEND)
-@@ -2004,6 +2005,60 @@
+@@ -843,17 +844,28 @@
+     Progress* const saved_progress = progress_;
+     progress_ = nullptr;
+     Image cast, decoded, framed;
+-    const bool ok = node_input_cast(in, cast, error) &&
+-                    node_decode_input(cast, decoded, error) &&
+-                    node_geometry(decoded, framed, error);
++    bool ok = node_input_cast(in, cast, error);
++    if (ok) {
++        ok = node_decode_input(cast, decoded, error);
++        cast = Image{};
++    }
++    if (ok) {
++        ok = node_geometry(decoded, framed, error);
++        decoded = Image{};
++    }
+     source_long_edge_ = saved_long_edge;
+     progress_ = saved_progress;
+     if (!ok) return false;
+ 
+-    // The whole image, not a stride: this is metered once per frame.
++    // In fast preview mode (`mixture_scale >= 2`), sample the 256 px strided grid
++    // instead of reading back 30 MB of float32 + 60 MB of double vectors per photo
++    // (preserves auto-exposure EV within <0.002 EV while exact export keeps full-frame).
++    const bool use_stride = harmony_perf::current_render_quality().mixture_scale >= 2;
+     std::vector<double> Y;
+     uint32_t sh = 0, sw = 0;
+-    if (!exposure_sample_y(framed, /*stride=*/false, Y, sh, sw, error)) return false;
++    const bool sampled = exposure_sample_y(framed, use_stride, Y, sh, sw, error);
++    framed = Image{};
++    if (!sampled) return false;
+     out = exposure_evs_from(Y, sh, sw);
+     return legacy_exposure_ev(Y, sh, sw, "center_weighted", out.center_weighted, error) &&
+            legacy_exposure_ev(Y, sh, sw, "average", out.average, error) &&
+@@ -1309,6 +1321,7 @@
+         Image diffused;
+         if (!blur_.mixture(corr, diffusion, diffused, error)) return false;
+         corr = diffused;
++        if (!gpu_->flush(error)) return false;
+     }
+ 
+     double a[3], b[3];
+@@ -1316,6 +1329,8 @@
+     fill3(b, -1.0);
+     Image log_raw_0;
+     if (!blur_.lincomb(log_raw, corr, a, b, log_raw_0, error)) return false;
++    corr = Image{};
++    if (!gpu_->flush(error)) return false;
+     return curve_interp(log_raw_0, baked_.coupler_curve_x, baked_.coupler_curve_inv,
+                         baked_.coupler_curve_y, baked_.film_curve_k, out, error);
+ }
+@@ -1329,6 +1344,51 @@
+ bool Pipeline::node_grain(const Image& in, Image& out, std::string& error) {
+     const GrainParams& g = params_.film_render.grain;
+     if (!g.active || g.amount <= 0.0) { out = in; return true; }
++    // In fast preview mode, run grain in 256-row overlapping strips so dye-cloud
++    // and micro-structure blur intermediates stay ~5 MB instead of 150-220 MB.
++    if (harmony_perf::current_render_quality().print_lut_size > 0 && in.h > 384u) {
++        const double px = pixel_size_um_ > 0.0 ? pixel_size_um_ : 15.0;
++        double max_sigma = std::max(0.0, g.blur);
++        if (g.sublayers_active) {
++            if (g.blur_dye_clouds_um > 0.0) max_sigma = std::max(max_sigma, g.blur_dye_clouds_um * 3.0);
++            if (g.micro_structure[0] > 0.0) max_sigma = std::max(max_sigma, g.micro_structure[0] / px);
++        }
++        const uint32_t halo = std::min<uint32_t>(48u, uint32_t(std::ceil(3.0 * max_sigma)) + 4u);
++        if (!alloc_like(in, out, error)) return false;
++        const uint32_t saved_seed = film_seed_;
++        constexpr uint32_t kGrainStripRows = 256u;
++        uint32_t strip_idx = 0;
++        for (uint32_t y0 = 0; y0 < in.h; y0 += kGrainStripRows, ++strip_idx) {
++            const StripSpan span{y0, std::min(kGrainStripRows, in.h - y0)};
++            BandRead read;
++            Image band_in;
++            if (!band_from(in, span, halo, read, band_in, error)) {
++                film_seed_ = saved_seed;
++                return false;
++            }
++            film_seed_ = saved_seed ^ ((strip_idx + 1u) * 2654435761u);
++            Image band_out;
++            bool ok = false;
++            if (g.amount == 1.0) {
++                ok = grain_realise(band_in, band_out, error);
++            } else {
++                Image grained;
++                ok = grain_realise(band_in, grained, error);
++                if (ok) {
++                    double a[3], b[3];
++                    fill3(a, 1.0 - g.amount);
++                    fill3(b, g.amount);
++                    ok = blur_.lincomb(band_in, grained, a, b, band_out, error);
++                }
++            }
++            if (!ok || !band_into(band_out, read, out, error) || !gpu_->flush(error)) {
++                film_seed_ = saved_seed;
++                return false;
++            }
++        }
++        film_seed_ = saved_seed;
++        return true;
++    }
+     if (g.amount == 1.0) return grain_realise(in, out, error);
+     Image grained;
+     if (!grain_realise(in, grained, error)) return false;
+@@ -1427,6 +1487,8 @@
+                 Image accumulated;
+                 if (!blur_.gaussian(layer, sigma, accumulated, error, 3.0, &grain, one)) return false;
+                 grain = accumulated;
++                layer = Image{};
++                if (!gpu_->flush(error)) return false;
+             }
+         }
+     } else {
+@@ -1479,6 +1541,7 @@
+             Image blurred;
+             if (!blur_.gaussian(field, sigma, blurred, error)) return false;
+             field = blurred;
++            if (!gpu_->flush(error)) return false;
+         }
+         Image multiplied;
+         if (!alloc_like(grain, multiplied, error)) return false;
+@@ -1727,24 +1790,55 @@
+     Timer t(this, "scanning.glare");
+     Image field;
+     // `print_seed_`: hoisted to `print_prefix`, one field per render.
+-    if (!lognormal_field(in.h, in.w, percent, glare.roughness * percent,
+-                         print_seed_, 200, false, field, error)) return false;
+-    // Pixels *at the full tier*, scaled to this one: the parameter is a
+-    // fraction of the frame, not of the film (see `GlareParams::blur`), so the
+-    // export is exactly what it always was and the canvas is what moves.
+     const double ratio = tier_ratio();
+     const double radius = std::sqrt(std::max(glare.amount, 0.0));
+-    if (glare.blur > 0.0) {
++    const double glare_sigma = glare.blur * ratio * radius;
++    const auto quality = harmony_perf::current_render_quality();
++    if (quality.mixture_scale >= 2 && glare_sigma > 0.0 && in.h >= 256u && in.w >= 256u) {
++        const uint32_t sh = (in.h + 1u) / 2u;
++        const uint32_t sw = (in.w + 1u) / 2u;
++        Image small_field;
++        if (!lognormal_field(sh, sw, percent, glare.roughness * percent,
++                             print_seed_, 200, false, small_field, error)) return false;
+         double sigma[3];
+-        fill3(sigma, glare.blur * ratio * radius);
+-        Image blurred;
+-        if (!blur_.gaussian(field, sigma, blurred, error)) return false;
+-        field = blurred;
++        fill3(sigma, glare_sigma * 0.5);
++        Image small_blurred;
++        if (!blur_.gaussian(small_field, sigma, small_blurred, error)) return false;
++        small_field = Image{};
++        if (!gpu_->flush(error)) return false;
++        const uint32_t act_u[3] = {1u, 1u, 1u};
++        const float ones[3] = {1.0f, 1.0f, 1.0f};
++        gpu::BufferRef act_buf = gpu_->upload_u32(act_u, 3, error);
++        gpu::BufferRef wt_buf = gpu_->upload(ones, sizeof ones, error);
++        if (!act_buf || !wt_buf) return false;
++        if (!alloc_like(in, field, error)) return false;
++        const uint32_t meta[5] = {small_blurred.h, small_blurred.w, in.h, in.w, 0u};
++        if (!gpu_->dispatch("spk_zoom_acc",
++                            {gpu::Arg::buf(small_blurred.buf), gpu::Arg::buf(in.buf),
++                             gpu::Arg::buf(in.buf), gpu::Arg::buf(act_buf),
++                             gpu::Arg::buf(wt_buf), gpu::Arg::inline_bytes(meta, 5),
++                             gpu::Arg::buf(field.buf)},
++                            in.pixels(), error)) return false;
++        small_blurred = Image{};
++        if (!gpu_->flush(error)) return false;
++    } else {
++        if (!lognormal_field(in.h, in.w, percent, glare.roughness * percent,
++                             print_seed_, 200, false, field, error)) return false;
++        if (glare.blur > 0.0) {
++            double sigma[3];
++            fill3(sigma, glare_sigma);
++            Image blurred;
++            if (!blur_.gaussian(field, sigma, blurred, error)) return false;
++            field = blurred;
++            if (!gpu_->flush(error)) return false;
++        }
+     }
+-    if (!alloc_like(in, out, error)) return false;
++    // `spk_glare_add` reads `in[i]` and `field[i]` strictly per-element; reuse `field`
++    // in place to avoid allocating a third full-frame GPU buffer.
++    out = std::move(field);
+     const uint32_t n[1] = {uint32_t(in.elements())};
+     return gpu_->dispatch("spk_glare_add",
+-                          {gpu::Arg::buf(in.buf), gpu::Arg::buf(field.buf),
++                          {gpu::Arg::buf(in.buf), gpu::Arg::buf(out.buf),
+                            gpu::Arg::buf(baked_.glare_illuminant), gpu::Arg::inline_bytes(n, 1),
+                            gpu::Arg::buf(out.buf)},
+                           in.elements(), error);
+@@ -1790,6 +1884,21 @@
+     Timer t(this, "scanning.scanner_blur");
+     double sigma[3];
+     fill3(sigma, sigma_px);
++    if (harmony_perf::current_render_quality().print_lut_size > 0 && in.h > 384u && sigma_px < 12.0) {
++        const uint32_t halo = std::min<uint32_t>(48u, uint32_t(std::ceil(4.0 * sigma_px)) + 2u);
++        if (!alloc_like(in, out, error)) return false;
++        constexpr uint32_t kStripRows = 256u;
++        for (uint32_t y0 = 0; y0 < in.h; y0 += kStripRows) {
++            const StripSpan span{y0, std::min(kStripRows, in.h - y0)};
++            BandRead read;
++            Image band_in, band_out;
++            if (!band_from(in, span, halo, read, band_in, error) ||
++                !blur_.gaussian(band_in, sigma, band_out, error) ||
++                !band_into(band_out, read, out, error) ||
++                !gpu_->flush(error)) return false;
++        }
++        return true;
++    }
+     return blur_.gaussian(in, sigma, out, error);
+ }
+ 
+@@ -1800,12 +1909,28 @@
+     Timer t(this, "scanning.unsharp");
+     double sigma[3];
+     fill3(sigma, sigma_px);
+-    Image blurred;
+-    if (!blur_.gaussian(in, sigma, blurred, error)) return false;
+-    // `rgb + amount * (rgb - blurred)`, folded into one pass.
+     double a[3], b[3];
+     fill3(a, 1.0 + amount);
+     fill3(b, -amount);
++    if (harmony_perf::current_render_quality().print_lut_size > 0 && in.h > 384u && sigma_px < 12.0) {
++        const uint32_t halo = std::min<uint32_t>(48u, uint32_t(std::ceil(4.0 * sigma_px)) + 2u);
++        if (!alloc_like(in, out, error)) return false;
++        constexpr uint32_t kStripRows = 256u;
++        for (uint32_t y0 = 0; y0 < in.h; y0 += kStripRows) {
++            const StripSpan span{y0, std::min(kStripRows, in.h - y0)};
++            BandRead read;
++            Image band_in, band_blurred, band_out;
++            if (!band_from(in, span, halo, read, band_in, error) ||
++                !blur_.gaussian(band_in, sigma, band_blurred, error) ||
++                !blur_.lincomb(band_in, band_blurred, a, b, band_out, error) ||
++                !band_into(band_out, read, out, error) ||
++                !gpu_->flush(error)) return false;
++        }
++        return true;
++    }
++    Image blurred;
++    if (!blur_.gaussian(in, sigma, blurred, error)) return false;
++    // `rgb + amount * (rgb - blurred)`, folded into one pass.
+     return blur_.lincomb(in, blurred, a, b, out, error);
+ }
+ 
+@@ -1991,6 +2116,7 @@
+     SPK_NODE(node_dir_couplers(in.cur, in.log_e_film, next, error));
+     out = in;
+     out.cur = next;
++    out.log_e_film = Image{};
+     return true;
+ }
+ 
+@@ -2004,6 +2130,60 @@
  }
  
  bool Pipeline::print_spectral(const Chain& in, Chain& out, std::string& error) {
@@ -67,3 +317,226 @@
      Image cur = in.cur, next;
      // RFC-032 §27 before RFC-028: where there is no film the DI encodes the
      // hole's density, not the frame's. `node_overscan_light` (the scan's view
+@@ -2155,9 +2335,143 @@
+     if (progress_) { progress_->total_nodes = node_count_; progress_->fired = 0; }
+     last_ae_ev_.reset();
+ 
+-    Image cur;
+-    if (!film_prefix(in, FrameShape{in.h, in.w}, cur, error)) return false;
+-    if (!film_segment(cur, out, error)) return false;
++    Chain chain;
++    if (!film_prefix(in, FrameShape{in.h, in.w}, chain.cur, error)) return false;
++
++    // Walk film stages releasing consumed full-frame planes immediately instead of
++    // holding film_prefix's output and prior stage inputs live across the whole run.
++    if (harmony_perf::current_render_quality().mixture_scale >= 2) {
++        if (harmony_perf::current_render_quality().transient_oneshot) {
++            // In one-shot mode, `engine.cpp` passes an owned transient `source` plane that is
++            // never read again after `film_prefix`; release it before downstream stages run.
++            if (in.buf.get() != chain.cur.buf.get()) {
++                const_cast<Image&>(in).buf = {};
++                if (!gpu_->flush(error)) return false;
++            }
++        }
++        // 1. film_scale_and_expose
++        {
++            Chain next;
++            if (!film_scale_and_expose(chain, next, error)) return false;
++            chain = std::move(next);
++            if (!gpu_->flush(error)) return false;
++        }
++        // 2. film_boost
++        {
++            Chain next;
++            if (!film_boost(chain, next, error)) return false;
++            chain = std::move(next);
++            if (!gpu_->flush(error)) return false;
++        }
++        // 3. film_overscan
++        {
++            Chain next;
++            if (!film_overscan(chain, next, error)) return false;
++            chain = std::move(next);
++            if (!gpu_->flush(error)) return false;
++        }
++        // 4. film_blurs (lens_blur -> halation, dropping consumed planes immediately)
++        {
++            Image next;
++            SPK_NODE(node_lens_blur(chain.cur, next, error));
++            chain.cur = std::move(next);
++            const HalationParams& hal = params_.film_render.halation;
++            if (hal.active) {
++                Timer t(this, "filming.expose.halation");
++                const HalationBlurs blurs = halation_blurs();
++                if (!blurs.scatter.empty()) {
++                    Image scattered;
++                    if (!blur_.mixture(chain.cur, blurs.scatter, scattered, error)) return false;
++                    double a[3], b[3];
++                    fill3(a, 1.0 - hal.scatter_amount);
++                    fill3(b, hal.scatter_amount);
++                    if (!blur_.lincomb(chain.cur, scattered, a, b, scattered, error)) return false;
++                    chain.cur = std::move(scattered);
++                    if (!gpu_->flush(error)) return false;
++                }
++                if (!blurs.bounces.empty()) {
++                    double a_tot[3], a[3], b[3];
++                    for (int c = 0; c < 3; ++c) {
++                        a_tot[c] = double(float(hal.halation_strength[c]) * float(hal.halation_amount));
++                    }
++                    if (hal.halation_renormalize) {
++                        for (int c = 0; c < 3; ++c) {
++                            a[c] = 1.0 / (1.0 + a_tot[c]);
++                            b[c] = a_tot[c] / (1.0 + a_tot[c]);
++                        }
++                    } else {
++                        fill3(a, 1.0);
++                        for (int c = 0; c < 3; ++c) b[c] = a_tot[c];
++                    }
++                    Image hb;
++                    if (!blur_.mixture(chain.cur, blurs.bounces, hb, error)) return false;
++                    if (!blur_.lincomb(chain.cur, hb, a, b, hb, error)) return false;
++                    chain.cur = std::move(hb);
++                    if (!gpu_->flush(error)) return false;
++                }
++            }
++        }
++        // 5. film_log_and_curves (free pre-log plane before allocating curve output)
++        {
++            Image log_e;
++            SPK_NODE(node_expose_log(chain.cur, log_e, error));
++            chain.cur = Image{};
++            if (!gpu_->flush(error)) return false;
++            chain.log_e_film = std::move(log_e);
++            Image cmy;
++            SPK_NODE(node_film_curves(chain.log_e_film, cmy, error));
++            chain.cur = std::move(cmy);
++        }
++        // 6. film_couplers (run in-place on `corr` so at most 2 full-frame planes are live)
++        {
++            const DirCouplersParams& dcp = params_.film_render.dir_couplers;
++            if (dcp.active) {
++                Timer t(this, "filming.develop.dir_couplers");
++                Image corr = std::move(chain.cur);
++                const uint32_t pos[1] = {params_.film.info.is_positive() ? 1u : 0u};
++                const uint32_t n[1] = {uint32_t(corr.pixels())};
++                if (!gpu_->dispatch("spk_couplers_correction",
++                                    {gpu::Arg::buf(corr.buf), gpu::Arg::buf(baked_.coupler_matrix),
++                                     gpu::Arg::buf(baked_.coupler_dmax), gpu::Arg::inline_bytes(pos, 1),
++                                     gpu::Arg::buf(baked_.coupler_shift), gpu::Arg::inline_bytes(n, 1),
++                                     gpu::Arg::buf(corr.buf)},
++                                    corr.pixels(), error)) return false;
++                if (!gpu_->flush(error)) return false;
++
++                const std::vector<Blur::Component> diffusion = dir_coupler_diffusion();
++                if (!diffusion.empty()) {
++                    if (!blur_.mixture(corr, diffusion, corr, error)) return false;
++                    if (!gpu_->flush(error)) return false;
++                }
++
++                double a[3], b[3];
++                fill3(a, 1.0);
++                fill3(b, -1.0);
++                if (!blur_.lincomb(chain.log_e_film, corr, a, b, corr, error)) return false;
++                chain.log_e_film = Image{};
++                if (!gpu_->flush(error)) return false;
++
++                Image coupled;
++                SPK_NODE(curve_interp(corr, baked_.coupler_curve_x, baked_.coupler_curve_inv,
++                                      baked_.coupler_curve_y, baked_.film_curve_k, coupled, error));
++                corr = Image{};
++                chain.cur = std::move(coupled);
++            } else {
++                chain.log_e_film = Image{};
++            }
++        }
++        // 7. film_grain (striped in fast preview mode)
++        {
++            Image grained;
++            SPK_NODE(node_grain(chain.cur, grained, error));
++            chain.cur = std::move(grained);
++        }
++        out = std::move(chain.cur);
++        progress_ = nullptr;
++        return true;
++    }
++
++    if (!film_segment(chain.cur, out, error)) return false;
+     progress_ = nullptr;
+     return true;
+ }
+@@ -2392,14 +2706,73 @@
+ }
+ 
+ bool Pipeline::print_segment(const Image& cmy, Image& out, std::string& error) {
++    if (harmony_perf::current_render_quality().mixture_scale >= 2 && !di_active_) {
++        Chain cur;
++        cur.cur = cmy;
++        // 1. print_spectral
++        {
++            Chain next;
++            if (!print_spectral(cur, next, error)) return false;
++            cur = std::move(next);
++            if (harmony_perf::current_render_quality().transient_oneshot &&
++                cmy.buf.get() != cur.cur.buf.get()) {
++                // One-shot transient session never reprints; release `negative` immediately
++                // after `print_spectral` consumes it so downstream print stages stay <= 2 planes.
++                const_cast<Image&>(cmy).buf = {};
++            }
++            if (!gpu_->flush(error)) return false;
++        }
++        // 2. print_glare
++        {
++            Chain next;
++            if (!print_glare(cur, next, error)) return false;
++            cur = std::move(next);
++            if (!gpu_->flush(error)) return false;
++        }
++        // 3. print_linear (drop each intermediate plane immediately)
++        {
++            Image next;
++            SPK_NODE(node_xyz_to_rgb(cur.cur, next, error));
++            cur.cur = std::move(next);
++            Image next2;
++            SPK_NODE(node_gamut_compress(cur.cur, next2, error));
++            cur.cur = std::move(next2);
++        }
++        // 4. print_scan_finish
++        {
++            Image next;
++            SPK_NODE(node_scanner_blur(cur.cur, next, error));
++            cur.cur = std::move(next);
++            Image next2;
++            SPK_NODE(node_unsharp(cur.cur, next2, error));
++            cur.cur = std::move(next2);
++            if (overscan_wanted()) {
++                Image next3;
++                SPK_NODE(node_overscan_light(cur.cur, next3, error));
++                cur.cur = std::move(next3);
++            }
++        }
++        // 5. print_output
++        {
++            Image next;
++            SPK_NODE(node_edr(cur.cur, next, error));
++            cur.cur = std::move(next);
++            Image encoded;
++            SPK_NODE(node_cctf(cur.cur, encoded, error));
++            cur.cur = std::move(encoded);
++        }
++        out = std::move(cur.cur);
++        return true;
++    }
+     Chain cur;
+     cur.cur = cmy;
+     for (size_t i = 0; i < kPrintStageCount; ++i) {
+         Chain next;
+         if (!(this->*kPrintStages[i].run)(cur, next, error)) return false;
+-        cur = next;
++        cur = std::move(next);
++        if (!gpu_->flush(error)) return false;
+     }
+-    out = cur.cur;
++    out = std::move(cur.cur);
+     return true;
+ }
+ 
