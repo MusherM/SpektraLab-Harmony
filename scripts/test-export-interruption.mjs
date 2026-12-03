@@ -3,8 +3,18 @@ import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 
 const source = readFileSync(new URL('../entry/src/main/ets/common/ExportAttempt.ets', import.meta.url), 'utf8');
-const { ExportAttempt } = await import('data:text/javascript;base64,' +
+const { ExportAttempt, isGalleryPermissionError } = await import('data:text/javascript;base64,' +
   Buffer.from(stripTypeScriptTypes(source)).toString('base64'));
+
+assert.equal(isGalleryPermissionError(201, ''), true);
+assert.equal(isGalleryPermissionError('201', ''), true);
+assert.equal(isGalleryPermissionError(13900012, 'Permission denied'), true);
+assert.equal(isGalleryPermissionError(14000011, 'Permission denied'), true);
+assert.equal(isGalleryPermissionError(undefined, 'Permission denied'), true);
+assert.equal(isGalleryPermissionError(undefined, 'Permission verification failed'), true);
+assert.equal(isGalleryPermissionError(401, 'Parameter error'), false);
+assert.equal(isGalleryPermissionError(14000011, 'System inner fail'), false);
+assert.equal(isGalleryPermissionError(undefined, 'No space left on device'), false);
 
 const cancelled = new ExportAttempt();
 assert.equal(cancelled.requestConfirmation(), true);

@@ -52,7 +52,7 @@ export struct BatchExportModal {
   }
 
   private remainingGrantCount(): number {
-    return Math.max(1, this.totalSteps - this.savedCount);
+    return Math.max(1, this.totalSteps - this.savedCount - this.failedCount);
   }
 
   build() {

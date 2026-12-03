@@ -31,7 +31,7 @@ import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import { taskpool, util } from '@kit.ArkTS';
 import { availableFrameBorders, borderAperture, BUILT_IN_FRAME_BORDERS, composeBorder, FrameBorder, loadBorderOverlay, NO_FRAME } from './FrameBorders';
 import { FrameBorderCard } from './FrameBorderCard';
-import { ExportAttempt } from '../common/ExportAttempt';
+import { ExportAttempt, isGalleryPermissionError } from '../common/ExportAttempt';
 import { MaterialPager } from './MaterialPager';
 import { materialFanPlacement, FanPlacement } from '../common/MaterialPagerRules';
 import {
@@ -4715,16 +4715,22 @@ struct Index {
     extension: string, title: string): Promise<string | undefined> {
     const library = photoAccessHelper.getPhotoAccessHelper(ctx);
     while (await attempt.beginCommit()) {
-      const request = photoAccessHelper.MediaAssetChangeRequest.createAssetRequest(
-        ctx, photoAccessHelper.PhotoType.IMAGE, extension, {title: title});
-      request.addResource(photoAccessHelper.ResourceType.IMAGE_RESOURCE, fileUri.getUriFromPath(temp));
       const started = Date.now();
       try {
+        const request = photoAccessHelper.MediaAssetChangeRequest.createAssetRequest(
+          ctx, photoAccessHelper.PhotoType.IMAGE, extension, {title: title});
+        request.addResource(photoAccessHelper.ResourceType.IMAGE_RESOURCE, fileUri.getUriFromPath(temp));
         await library.applyChanges(request);
         AppLog.record('export write ms=' + (Date.now() - started));
         return request.getAsset().displayName;
       } catch (err) {
-        if ((err as BusinessError).code !== 201) throw new Error((err as BusinessError).message);
+        const bizErr = err as BusinessError;
+        const msg = String(bizErr.message ?? err);
+        if (!isGalleryPermissionError(bizErr.code, msg)) {
+          throw new Error((bizErr.code !== undefined ? 'code=' + bizErr.code + ' ' : '') + msg);
+        }
+        AppLog.record('export grant expired' + (bizErr.code !== undefined ? ' code=' + bizErr.code : '') +
+          (msg ? ' ' + msg.slice(0, 120) : ''));
         attempt.committing = false;
         this.waitingForSaveGrant = true;
         this.message = '请再点一次保存，继续写入相册';
@@ -5023,16 +5029,22 @@ struct Index {
     extension: string, title: string): Promise<string | undefined> {
     const library = photoAccessHelper.getPhotoAccessHelper(ctx);
     while (!this.batchExportCancelled && await attempt.beginCommit()) {
-      const request = photoAccessHelper.MediaAssetChangeRequest.createAssetRequest(
-        ctx, photoAccessHelper.PhotoType.IMAGE, extension, {title: title});
-      request.addResource(photoAccessHelper.ResourceType.IMAGE_RESOURCE, fileUri.getUriFromPath(temp));
       const started = Date.now();
       try {
+        const request = photoAccessHelper.MediaAssetChangeRequest.createAssetRequest(
+          ctx, photoAccessHelper.PhotoType.IMAGE, extension, {title: title});
+        request.addResource(photoAccessHelper.ResourceType.IMAGE_RESOURCE, fileUri.getUriFromPath(temp));
         await library.applyChanges(request);
         AppLog.record('batch export write ms=' + (Date.now() - started));
         return request.getAsset().displayName;
       } catch (err) {
-        if ((err as BusinessError).code !== 201) throw new Error((err as BusinessError).message);
+        const bizErr = err as BusinessError;
+        const msg = String(bizErr.message ?? err);
+        if (!isGalleryPermissionError(bizErr.code, msg)) {
+          throw new Error((bizErr.code !== undefined ? 'code=' + bizErr.code + ' ' : '') + msg);
+        }
+        AppLog.record('batch export grant expired' + (bizErr.code !== undefined ? ' code=' + bizErr.code : '') +
+          (msg ? ' ' + msg.slice(0, 120) : ''));
         attempt.committing = false;
         this.exportModalState = 'waitingGrant';
         this.waitingForSaveGrant = true;
