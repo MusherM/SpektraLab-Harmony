@@ -6,7 +6,36 @@
  #include "timer.hpp"
  #include "halation_psf.hpp"
  #if !defined(__APPLE__) || defined(SPK_VULKAN_BACKEND)
-@@ -843,17 +844,28 @@
+@@ -10,6 +11,16 @@
+ #include <cstring>
+ 
+ namespace spk {
++
++namespace {
++thread_local uint32_t grain_pixel_offset = 0;
++
++struct GrainBandOffset {
++    uint32_t previous = grain_pixel_offset;
++    explicit GrainBandOffset(uint32_t offset) { grain_pixel_offset = offset; }
++    ~GrainBandOffset() { grain_pixel_offset = previous; }
++};
++}
+ 
+ // --- the two matrix conventions the kernels use, named so they cannot be
+ // confused again.
+@@ -535,9 +546,9 @@
+     const float p[2] = {float(mean), float(std)};
+     gpu::BufferRef p_buf = gpu_->upload(p, sizeof p, error);
+     if (!p_buf) return false;
+-    const uint32_t meta[4] = {uint32_t(out.pixels()), seed, stream0, per_channel ? 1u : 0u};
++    const uint32_t meta[5] = {uint32_t(out.pixels()), seed, stream0, per_channel ? 1u : 0u, grain_pixel_offset};
+     return gpu_->dispatch("spk_lognormal_field",
+-                          {gpu::Arg::buf(p_buf), gpu::Arg::inline_bytes(meta, 4), gpu::Arg::buf(out.buf)},
++                          {gpu::Arg::buf(p_buf), gpu::Arg::inline_bytes(meta, 5), gpu::Arg::buf(out.buf)},
+                           out.pixels(), error);
+ }
+ 
+@@ -843,17 +854,28 @@
      Progress* const saved_progress = progress_;
      progress_ = nullptr;
      Image cast, decoded, framed;
@@ -40,7 +69,7 @@
      out = exposure_evs_from(Y, sh, sw);
      return legacy_exposure_ev(Y, sh, sw, "center_weighted", out.center_weighted, error) &&
             legacy_exposure_ev(Y, sh, sw, "average", out.average, error) &&
-@@ -1309,6 +1321,7 @@
+@@ -1309,6 +1331,7 @@
          Image diffused;
          if (!blur_.mixture(corr, diffusion, diffused, error)) return false;
          corr = diffused;
@@ -48,7 +77,7 @@
      }
  
      double a[3], b[3];
-@@ -1316,6 +1329,8 @@
+@@ -1316,6 +1339,8 @@
      fill3(b, -1.0);
      Image log_raw_0;
      if (!blur_.lincomb(log_raw, corr, a, b, log_raw_0, error)) return false;
@@ -57,7 +86,7 @@
      return curve_interp(log_raw_0, baked_.coupler_curve_x, baked_.coupler_curve_inv,
                          baked_.coupler_curve_y, baked_.film_curve_k, out, error);
  }
-@@ -1329,6 +1344,51 @@
+@@ -1329,6 +1354,45 @@
  bool Pipeline::node_grain(const Image& in, Image& out, std::string& error) {
      const GrainParams& g = params_.film_render.grain;
      if (!g.active || g.amount <= 0.0) { out = in; return true; }
@@ -72,18 +101,14 @@
 +        }
 +        const uint32_t halo = std::min<uint32_t>(48u, uint32_t(std::ceil(3.0 * max_sigma)) + 4u);
 +        if (!alloc_like(in, out, error)) return false;
-+        const uint32_t saved_seed = film_seed_;
 +        constexpr uint32_t kGrainStripRows = 256u;
-+        uint32_t strip_idx = 0;
-+        for (uint32_t y0 = 0; y0 < in.h; y0 += kGrainStripRows, ++strip_idx) {
++        for (uint32_t y0 = 0; y0 < in.h; y0 += kGrainStripRows) {
 +            const StripSpan span{y0, std::min(kGrainStripRows, in.h - y0)};
 +            BandRead read;
 +            Image band_in;
-+            if (!band_from(in, span, halo, read, band_in, error)) {
-+                film_seed_ = saved_seed;
-+                return false;
-+            }
-+            film_seed_ = saved_seed ^ ((strip_idx + 1u) * 2654435761u);
++            if (!band_from(in, span, halo, read, band_in, error)) return false;
++            // Halo rows share the same random coordinates as their neighbors.
++            const GrainBandOffset offset(read.y0 * in.w);
 +            Image band_out;
 +            bool ok = false;
 +            if (g.amount == 1.0) {
@@ -99,17 +124,49 @@
 +                }
 +            }
 +            if (!ok || !band_into(band_out, read, out, error) || !gpu_->flush(error)) {
-+                film_seed_ = saved_seed;
 +                return false;
 +            }
 +        }
-+        film_seed_ = saved_seed;
 +        return true;
 +    }
      if (g.amount == 1.0) return grain_realise(in, out, error);
      Image grained;
      if (!grain_realise(in, grained, error)) return false;
-@@ -1427,6 +1487,8 @@
+@@ -1391,13 +1455,13 @@
+ 
+         if (!dye_clouds) {
+             if (!alloc_like(in, grain, error)) return false;
+-            const uint32_t meta[4] = {uint32_t(k), uint32_t(in.pixels()),
+-                                      params_.film.info.is_positive() ? 1u : 0u, seed};
++            const uint32_t meta[5] = {uint32_t(k), uint32_t(in.pixels()),
++                                      params_.film.info.is_positive() ? 1u : 0u, seed, grain_pixel_offset};
+             if (!gpu_->dispatch("spk_grain_layers",
+                                 {gpu::Arg::buf(in.buf), gpu::Arg::buf(baked_.grain_xa),
+                                  gpu::Arg::buf(baked_.grain_inv), gpu::Arg::buf(baked_.grain_ylay),
+                                  gpu::Arg::buf(lp_buf), gpu::Arg::buf(baked_.grain_streams),
+-                                 gpu::Arg::inline_bytes(meta, 4), gpu::Arg::buf(grain.buf)},
++                                 gpu::Arg::inline_bytes(meta, 5), gpu::Arg::buf(grain.buf)},
+                                 in.pixels(), error)) return false;
+         } else {
+             // The dye-cloud blur is per (sub-layer, channel), so each
+@@ -1410,13 +1474,13 @@
+             for (uint32_t sl = 0; sl < 3; ++sl) {
+                 Image layer;
+                 if (!alloc_like(in, layer, error)) return false;
+-                const uint32_t meta[5] = {uint32_t(k), uint32_t(in.pixels()),
+-                                          params_.film.info.is_positive() ? 1u : 0u, seed, sl};
++                const uint32_t meta[6] = {uint32_t(k), uint32_t(in.pixels()),
++                                          params_.film.info.is_positive() ? 1u : 0u, seed, sl, grain_pixel_offset};
+                 if (!gpu_->dispatch("spk_grain_layer_one",
+                                     {gpu::Arg::buf(in.buf), gpu::Arg::buf(baked_.grain_xa),
+                                      gpu::Arg::buf(baked_.grain_inv), gpu::Arg::buf(baked_.grain_ylay),
+                                      gpu::Arg::buf(lp_buf), gpu::Arg::buf(baked_.grain_streams),
+-                                     gpu::Arg::inline_bytes(meta, 5), gpu::Arg::buf(layer.buf)},
++                                     gpu::Arg::inline_bytes(meta, 6), gpu::Arg::buf(layer.buf)},
+                                     in.pixels(), error)) return false;
+                 double sigma[3];
+                 for (int ch = 0; ch < 3; ++ch)
+@@ -1427,6 +1491,8 @@
                  Image accumulated;
                  if (!blur_.gaussian(layer, sigma, accumulated, error, 3.0, &grain, one)) return false;
                  grain = accumulated;
@@ -118,7 +175,20 @@
              }
          }
      } else {
-@@ -1479,6 +1541,7 @@
+@@ -1447,10 +1513,10 @@
+         gpu::BufferRef streams_buf = gpu_->upload_u32(streams, 3, error);
+         if (!lp_buf || !streams_buf) return false;
+         if (!alloc_like(in, grain, error)) return false;
+-        const uint32_t meta[3] = {uint32_t(in.pixels()), uint32_t(nsub), seed};
++        const uint32_t meta[4] = {uint32_t(in.pixels()), uint32_t(nsub), seed, grain_pixel_offset};
+         if (!gpu_->dispatch("spk_grain_simple",
+                             {gpu::Arg::buf(in.buf), gpu::Arg::buf(lp_buf), gpu::Arg::buf(streams_buf),
+-                             gpu::Arg::inline_bytes(meta, 3), gpu::Arg::buf(grain.buf)},
++                             gpu::Arg::inline_bytes(meta, 4), gpu::Arg::buf(grain.buf)},
+                             in.pixels(), error)) return false;
+         double s[3], t0[3];
+         fill3(s, 1.0 / double(nsub));
+@@ -1479,6 +1545,7 @@
              Image blurred;
              if (!blur_.gaussian(field, sigma, blurred, error)) return false;
              field = blurred;
@@ -126,7 +196,7 @@
          }
          Image multiplied;
          if (!alloc_like(grain, multiplied, error)) return false;
-@@ -1727,24 +1790,55 @@
+@@ -1727,24 +1794,55 @@
      Timer t(this, "scanning.glare");
      Image field;
      // `print_seed_`: hoisted to `print_prefix`, one field per render.
@@ -138,6 +208,11 @@
      const double ratio = tier_ratio();
      const double radius = std::sqrt(std::max(glare.amount, 0.0));
 -    if (glare.blur > 0.0) {
+-        double sigma[3];
+-        fill3(sigma, glare.blur * ratio * radius);
+-        Image blurred;
+-        if (!blur_.gaussian(field, sigma, blurred, error)) return false;
+-        field = blurred;
 +    const double glare_sigma = glare.blur * ratio * radius;
 +    const auto quality = harmony_perf::current_render_quality();
 +    if (quality.mixture_scale >= 2 && glare_sigma > 0.0 && in.h >= 256u && in.w >= 256u) {
@@ -146,11 +221,7 @@
 +        Image small_field;
 +        if (!lognormal_field(sh, sw, percent, glare.roughness * percent,
 +                             print_seed_, 200, false, small_field, error)) return false;
-         double sigma[3];
--        fill3(sigma, glare.blur * ratio * radius);
--        Image blurred;
--        if (!blur_.gaussian(field, sigma, blurred, error)) return false;
--        field = blurred;
++        double sigma[3];
 +        fill3(sigma, glare_sigma * 0.5);
 +        Image small_blurred;
 +        if (!blur_.gaussian(small_field, sigma, small_blurred, error)) return false;
@@ -194,7 +265,7 @@
                             gpu::Arg::buf(baked_.glare_illuminant), gpu::Arg::inline_bytes(n, 1),
                             gpu::Arg::buf(out.buf)},
                            in.elements(), error);
-@@ -1790,6 +1884,21 @@
+@@ -1790,6 +1888,21 @@
      Timer t(this, "scanning.scanner_blur");
      double sigma[3];
      fill3(sigma, sigma_px);
@@ -216,7 +287,7 @@
      return blur_.gaussian(in, sigma, out, error);
  }
  
-@@ -1800,12 +1909,28 @@
+@@ -1800,12 +1913,28 @@
      Timer t(this, "scanning.unsharp");
      double sigma[3];
      fill3(sigma, sigma_px);
@@ -248,7 +319,7 @@
      return blur_.lincomb(in, blurred, a, b, out, error);
  }
  
-@@ -1991,6 +2116,7 @@
+@@ -1991,6 +2120,7 @@
      SPK_NODE(node_dir_couplers(in.cur, in.log_e_film, next, error));
      out = in;
      out.cur = next;
@@ -256,7 +327,7 @@
      return true;
  }
  
-@@ -2004,6 +2130,60 @@
+@@ -2004,6 +2134,60 @@
  }
  
  bool Pipeline::print_spectral(const Chain& in, Chain& out, std::string& error) {
@@ -317,7 +388,7 @@
      Image cur = in.cur, next;
      // RFC-032 §27 before RFC-028: where there is no film the DI encodes the
      // hole's density, not the frame's. `node_overscan_light` (the scan's view
-@@ -2155,9 +2335,143 @@
+@@ -2155,9 +2339,143 @@
      if (progress_) { progress_->total_nodes = node_count_; progress_->fired = 0; }
      last_ae_ev_.reset();
  
@@ -464,7 +535,7 @@
      progress_ = nullptr;
      return true;
  }
-@@ -2392,14 +2706,73 @@
+@@ -2392,14 +2710,73 @@
  }
  
  bool Pipeline::print_segment(const Image& cmy, Image& out, std::string& error) {

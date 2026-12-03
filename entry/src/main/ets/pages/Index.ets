@@ -155,6 +155,7 @@ interface CachedPhotoEntry {
   original?: image.PixelMap;
   croppedOriginal?: image.PixelMap;
   croppedOriginalKey: string;
+  originalFromDisk?: boolean;
   preview?: image.PixelMap;
   previewKey: string;
   croppedPreview?: image.PixelMap;
@@ -846,6 +847,8 @@ struct Index {
   private readonly diskSpillInFlight: Set<string> = new Set<string>();
   private readonly deferredSpillReleases: Set<CachedPhotoEntry> = new Set<CachedPhotoEntry>();
   private diskCacheDirReady: boolean = false;
+  private diskSpillUnavailable: boolean = false;
+  private stageOriginalFromDisk: boolean = false;
   private diskCacheSeq: number = 0;
   private readonly borderOverlayCache: Map<string, image.PixelMap> = new Map<string, image.PixelMap>();
   private readonly borderOverlayLru: LruCacheIndex = new LruCacheIndex(
@@ -1089,6 +1092,8 @@ struct Index {
   }
 
   private clearDiskPreviewCacheFiles(): void {
+    this.diskSpillUnavailable = false;
+    this.diskCacheDirReady = false;
     this.diskPreviewCache.forEach((disk: DiskCachedPhotoEntry) => {
       this.unlinkQuiet(disk.filePath);
     });
@@ -1202,7 +1207,7 @@ struct Index {
       if (this.deferredSpillReleases.has(entry)) {
         this.deferredSpillReleases.delete(entry);
         this.releaseCachedEntry(entry);
-        if (packed) this.unlinkQuiet(filePath);
+        this.unlinkQuiet(filePath);
         if (gen === this.preloadGen) this.queueBatchPrecomputePump(gen);
         return false;
       }
@@ -1210,7 +1215,11 @@ struct Index {
 
     if (!packed) {
       this.unlinkQuiet(filePath);
-      if (gen === this.preloadGen) this.queueBatchPrecomputePump(gen);
+      if (this.photoCache.get(targetId) === entry) {
+        this.diskSpillUnavailable = true;
+        AppLog.record('precompute disk spill unavailable; retaining hot previews in RAM');
+        this.queueBatchPrecomputePump(this.preloadGen);
+      }
       return false;
     }
 
@@ -1260,6 +1269,7 @@ struct Index {
   }
 
   private spillColdEntriesToDisk(gen: number): boolean {
+    if (this.diskSpillUnavailable) return false;
     const hotIds = this.getHotRamNeighborIds();
     let startedSpill = false;
     const coldIds: string[] = [];
@@ -1337,10 +1347,12 @@ struct Index {
           entry.previewKey = disk.previewKey;
           break;
         case 'croppedOriginal':
+          entry.originalFromDisk = true;
           entry.croppedOriginal = pixelMap;
           entry.croppedOriginalKey = disk.croppedOriginalKey;
           break;
         case 'original':
+          entry.originalFromDisk = true;
           entry.original = pixelMap;
           break;
       }
@@ -1578,6 +1590,7 @@ struct Index {
       rawRotation: this.rawRotation,
       warning: item.warning,
       original: this.original,
+      originalFromDisk: this.stageOriginalFromDisk,
       croppedOriginal: this.croppedOriginal,
       croppedOriginalKey: this.croppedOriginal ? geomKey : '',
       preview: validPreviewKey ? this.preview : undefined,
@@ -1659,15 +1672,16 @@ struct Index {
     const wantInput = need.needInput === true || need.needPreview === true;
     const wantOriginal = need.needOriginal === true || wantInput || need.needTone === true;
 
-    // Fast synchronous recovery of JPG input from existing original PixelMap (zero disk I/O).
-    if (wantInput && !this.input && this.original && !this.linear && this.rawRotation === 0) {
+    // A disk JPEG can be displayed immediately, but editing must use the source.
+    if (wantInput && !this.input && this.original && !this.stageOriginalFromDisk &&
+      !this.linear && this.rawRotation === 0) {
       try {
         this.input = this.extractRgbaBuffer(this.original);
       } catch (_) {}
     }
 
     // Phase A: Hydrate input + original (+ croppedOriginal).
-    if ((wantInput && !this.input) || (wantOriginal && !this.original)) {
+    if ((wantInput && !this.input) || (wantOriginal && (!this.original || this.stageOriginalFromDisk))) {
       if (this.activeHydrationPhotoId === targetId && this.activeHydrationBasePromise) {
         await this.activeHydrationBasePromise;
       } else {
@@ -1678,11 +1692,12 @@ struct Index {
         const cacheDir = (this.getUIContext().getHostContext() as common.UIAbilityContext).cacheDir;
         const priority = silent ? taskpool.Priority.MEDIUM : taskpool.Priority.HIGH;
         const started = Date.now();
-        const basePromise = (async (): Promise<boolean> => {
+        const basePromise = Promise.resolve().then(async (): Promise<boolean> => {
           let file: fs.File | undefined;
           let operation = 0;
           let raw = false;
           try {
+            if (!isAlive()) return false;
             file = fs.openSync(targetUri, fs.OpenMode.READ_ONLY);
             let frame: RawFrame;
             let rotation = 0;
@@ -1715,7 +1730,7 @@ struct Index {
               return false;
             }
             let restoredCropped: image.PixelMap | undefined;
-            if (this.hasGeometry() && !this.croppedOriginal) {
+            if (this.hasGeometry() && (!this.croppedOriginal || this.stageOriginalFromDisk)) {
               try {
                 restoredCropped = editedPhoto(restoredOriginal, this.geometry);
               } catch (_) {
@@ -1728,15 +1743,19 @@ struct Index {
               return false;
             }
             if (!this.input) this.input = frame.pixels;
-            if (!this.original) {
+            if (this.stageOriginalFromDisk) {
+              const diskOriginal = this.original;
+              const diskCropped = this.croppedOriginal;
               this.original = restoredOriginal;
-            } else {
-              restoredOriginal.release();
-            }
-            if (!this.croppedOriginal && restoredCropped) {
               this.croppedOriginal = restoredCropped;
+              this.stageOriginalFromDisk = false;
+              diskOriginal?.release();
+              diskCropped?.release();
             } else {
-              restoredCropped?.release();
+              if (!this.original) this.original = restoredOriginal;
+              else restoredOriginal.release();
+              if (!this.croppedOriginal) this.croppedOriginal = restoredCropped;
+              else restoredCropped?.release();
             }
             if (!this.baseThumbs.has(targetId) && this.original) {
               const thumb = this.scaleThumbFromPixelMap(this.original, 200);
@@ -1762,12 +1781,14 @@ struct Index {
               this.queueBatchPrecomputePump(this.preloadGen);
             }
           }
-        })();
+        });
         this.activeHydrationBasePromise = basePromise;
         await basePromise;
       }
       if (!isAlive()) return false;
     }
+
+    if (wantOriginal && this.stageOriginalFromDisk) return false;
 
     if (wantOriginal && this.original && this.hasGeometry() && !this.croppedOriginal) {
       try {
@@ -1908,6 +1929,7 @@ struct Index {
 
   private detachStageWithoutRelease(): void {
     this.stagePhotoId = '';
+    this.stageOriginalFromDisk = false;
     this.stageGeometryKey = 'full';
     this.stagePreviewKey = '';
     this.stageToneKey = '';
@@ -2091,7 +2113,7 @@ struct Index {
       this.browseDirection,
       readinessById,
       inFlightIds,
-      BATCH_PRELOAD_MAX_AHEAD,
+      this.diskSpillUnavailable ? BATCH_HOT_RAM_CACHE_COUNT : BATCH_PRELOAD_MAX_AHEAD,
       this.currentPrecomputeOrderContext()
     );
     if (candidates.length === 0) {
@@ -2879,7 +2901,7 @@ struct Index {
     const targetId = this.stagePhotoId;
     const needPreview = this.hasMaterials() && !this.preview;
     const needTone = hasToneAdjustments(this.tone) && !this.tonedFull;
-    if (!this.original || needPreview || needTone) {
+    if (!this.original || this.stageOriginalFromDisk || needPreview || needTone) {
       const ok = await this.ensureActiveStageHydrated({
         needInput: needPreview,
         needOriginal: true,
@@ -2991,7 +3013,7 @@ struct Index {
       if (request !== this.borderRequest || !this.editorActive || this.stagePhotoId !== targetId) return;
       const framing = this.framingFor(border);
       let photo = framing ? this.effectiveFull() : this.borderBase();
-      if (!photo) {
+      if (!photo || this.stageOriginalFromDisk) {
         const needPreview = this.hasMaterials() && !this.preview;
         const needTone = hasToneAdjustments(this.tone) && !this.tonedFull;
         const ok = await this.ensureActiveStageHydrated({
@@ -3150,6 +3172,7 @@ struct Index {
     const prevCroppedToned = this.croppedToned;
     const prevFramed = this.framed;
     this.stagePhotoId = '';
+    this.stageOriginalFromDisk = false;
     this.stageGeometryKey = 'full';
     this.stagePreviewKey = '';
     this.stageToneKey = '';
@@ -3410,7 +3433,7 @@ struct Index {
       }
     } else {
       // Partial hit (uncompacted entry or JPG with original only): recover JPG input if needed and reuse valid layers.
-      if (!cached.input && cached.original && !cached.linear && cached.rawRotation === 0) {
+      if (!cached.input && cached.original && !cached.originalFromDisk && !cached.linear && cached.rawRotation === 0) {
         try { cached.input = this.extractRgbaBuffer(cached.original); } catch (_) {}
       }
 
@@ -3544,6 +3567,7 @@ struct Index {
     this.heightPx = cached.heightPx;
     this.rawRotation = cached.rawRotation;
     this.original = cached.original;
+    this.stageOriginalFromDisk = cached.originalFromDisk === true;
     this.croppedOriginal = nextCroppedOriginal;
     this.preview = nextPreview;
     this.croppedPreview = nextCroppedPreview;
@@ -3612,7 +3636,7 @@ struct Index {
         }
       } else {
         this.updateActiveLookThumb();
-        if (!this.input || !this.original || (wantGeomKey !== 'full' && !this.croppedOriginal)) {
+        if (!this.input || !this.original || this.stageOriginalFromDisk || (wantGeomKey !== 'full' && !this.croppedOriginal)) {
           this.scheduleSilentActiveHydration(60);
         }
       }
@@ -3683,7 +3707,7 @@ struct Index {
       this.photoCache.delete(targetId);
       this.photoCacheLru.remove(targetId);
       const canUseCached = isFinalLayerReady(item, this.snapshotForCachedEntry(cachedHit), this.expectedKeysForItem(item)) ||
-        (!!cachedHit.original && (!!cachedHit.input || (!cachedHit.linear && cachedHit.rawRotation === 0)));
+        (!!cachedHit.original && (!!cachedHit.input || (!cachedHit.originalFromDisk && !cachedHit.linear && cachedHit.rawRotation === 0)));
       if (canUseCached) {
         if (!stashedPrev && this.stagePhotoId !== targetId) {
           this.releaseStageMaps();
@@ -4255,7 +4279,7 @@ struct Index {
     this.cancelBatchPreload();
     this.toneVersion++;
     const targetId = this.stagePhotoId;
-    if (!this.untonedFull() && this.hasStagePhoto()) {
+    if ((!this.untonedFull() || this.stageOriginalFromDisk) && this.hasStagePhoto()) {
       const needPreview = this.hasMaterials() && !this.preview;
       const ok = await this.ensureActiveStageHydrated({
         needInput: needPreview,
@@ -4571,7 +4595,7 @@ struct Index {
     if (this.hasStagePhoto() && (index === BORDER_TAB || index === ADJUST_TAB)) {
       const needPreview = this.hasMaterials() && !this.preview;
       const needTone = index === BORDER_TAB && hasToneAdjustments(this.tone) && !this.tonedFull;
-      if (!this.original || needPreview || needTone) {
+      if (!this.original || this.stageOriginalFromDisk || needPreview || needTone) {
         void this.ensureActiveStageHydrated({
           needInput: needPreview,
           needOriginal: true,
@@ -5561,7 +5585,7 @@ struct Index {
   private adjustTone(toneIndex: number, value: number, mode: SliderChangeMode): void {
     if (!this.hasStagePhoto()) return;
     this.cancelBatchPreload();
-    if (mode === SliderChangeMode.Begin && !this.untonedFull()) {
+    if (mode === SliderChangeMode.Begin && (!this.untonedFull() || this.stageOriginalFromDisk)) {
       const needPreview = this.hasMaterials() && !this.preview;
       void this.ensureActiveStageHydrated({
         needInput: needPreview,
