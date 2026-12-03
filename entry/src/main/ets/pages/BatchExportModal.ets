@@ -51,10 +51,6 @@ export struct BatchExportModal {
     return Math.min(100, Math.round(this.currentStep * 100 / this.totalSteps));
   }
 
-  private remainingGrantCount(): number {
-    return Math.max(1, this.totalSteps - this.savedCount - this.failedCount);
-  }
-
   build() {
     Stack({ alignContent: Alignment.Center }) {
       Column() {}.width('100%').height('100%').backgroundColor('#73000000')
@@ -152,8 +148,7 @@ export struct BatchExportModal {
           }.width('100%')
         } else if (this.modalState === 'waitingGrant') {
           Text('继续写入相册').fontSize(17).fontWeight(FontWeight.Bold).fontColor('#FFDA9E').width('100%')
-          Text('已保存 ' + this.savedCount + ' 张，第 ' + this.currentStep + ' 张已冲印完成。再点一次保存即可继续写入剩余 ' +
-            this.remainingGrantCount() + ' 张，无需重新冲印。')
+          Text('请再点一次保存，继续准备本批照片的相册文件。')
             .fontSize(13).lineHeight(20).fontColor('#F2D6A7').width('100%').padding(12)
             .backgroundColor('#20EFBD70').borderRadius(EDITOR_CORNER_RADIUS)
             .border({ width: 0.5, color: '#59EFBD70', radius: EDITOR_CORNER_RADIUS })
@@ -194,7 +189,7 @@ export struct BatchExportModal {
               .fontColor(this.failedCount > 0 ? '#ECE5DC' : '#32271D')
               .fontSize(15).fontWeight(FontWeight.Medium)
               .onClick(() => this.onClose())
-            if (this.failedCount > 0) {
+            if (this.failedCount > 0 || (this.cancelledRemaining && this.savedCount < this.totalSteps)) {
               Column() {
                 SaveButton({ icon: SaveIconStyle.LINES, text: SaveDescription.SAVE, buttonType: ButtonType.Normal })
                   .width('100%').height(44).borderRadius(EDITOR_CORNER_RADIUS).backgroundColor('#EFBD70')

@@ -31,6 +31,7 @@ import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import { taskpool, util } from '@kit.ArkTS';
 import { availableFrameBorders, borderAperture, BUILT_IN_FRAME_BORDERS, composeBorder, FrameBorder, loadBorderOverlay, NO_FRAME } from './FrameBorders';
 import { FrameBorderCard } from './FrameBorderCard';
+import { BatchAlbumTargets } from '../common/BatchAlbumTargets';
 import { ExportAttempt, isGalleryPermissionError } from '../common/ExportAttempt';
 import { MaterialPager } from './MaterialPager';
 import { materialFanPlacement, FanPlacement } from '../common/MaterialPagerRules';
@@ -812,7 +813,7 @@ struct Index {
   @State private syncTargetDescription: string = '';
   @State private exportModalOpen: boolean = false;
   @State private exportModalState: string = 'confirm';
-  private exportScopeIndices: number[] = [];
+  private readonly completedAlbumKeys: Map<number, string> = new Map<number, string>();
   @State private exportSummary: BatchExportSummary = {
     targetIndices: [], exportableIndices: [], skippedRawIndices: [], skippedUneditedIndices: [], skippedFailedIndices: []
   };
@@ -5003,7 +5004,7 @@ struct Index {
     this.borderRequest++;
     this.borderLoading = false;
     const summary = summarizeBatchExport(this.batchItems, indices);
-    this.exportScopeIndices = summary.targetIndices;
+    this.completedAlbumKeys.clear();
     this.exportSummary = summary;
     this.exportModalState = 'confirm';
     this.exportModalError = '';
@@ -5025,34 +5026,22 @@ struct Index {
     this.resumeSaveAuthorization();
   }
 
-  private async publishBatchExport(ctx: common.UIAbilityContext, attempt: ExportAttempt, temp: string,
-    extension: string, title: string): Promise<string | undefined> {
-    const library = photoAccessHelper.getPhotoAccessHelper(ctx);
-    while (!this.batchExportCancelled && await attempt.beginCommit()) {
-      const started = Date.now();
+  private async reserveBatchTarget(targets: BatchAlbumTargets, index: number, item: BatchPhotoState,
+    extension: string, library: photoAccessHelper.PhotoAccessHelper): Promise<void> {
+    const title = exportTitle(item.name, item.film, item.paper);
+    while (!this.batchExportCancelled && this.editorActive) {
       try {
-        const request = photoAccessHelper.MediaAssetChangeRequest.createAssetRequest(
-          ctx, photoAccessHelper.PhotoType.IMAGE, extension, {title: title});
-        request.addResource(photoAccessHelper.ResourceType.IMAGE_RESOURCE, fileUri.getUriFromPath(temp));
-        await library.applyChanges(request);
-        AppLog.record('batch export write ms=' + (Date.now() - started));
-        return request.getAsset().displayName;
+        await targets.reserve(index, item.uri, title, extension, library);
+        return;
       } catch (err) {
-        const bizErr = err as BusinessError;
-        const msg = String(bizErr.message ?? err);
-        if (!isGalleryPermissionError(bizErr.code, msg)) {
-          throw new Error((bizErr.code !== undefined ? 'code=' + bizErr.code + ' ' : '') + msg);
-        }
-        AppLog.record('batch export grant expired' + (bizErr.code !== undefined ? ' code=' + bizErr.code : '') +
-          (msg ? ' ' + msg.slice(0, 120) : ''));
-        attempt.committing = false;
+        const error = err as BusinessError;
+        if (!isGalleryPermissionError(error.code, String(error.message ?? err))) throw err as Error;
+        if (this.batchExportCancelled || !this.editorActive) return;
         this.exportModalState = 'waitingGrant';
         this.waitingForSaveGrant = true;
         await new Promise<void>((resolve) => { this.resumeSaveGrant = resolve; });
-        if (!this.batchExportCancelled && !attempt.cancelled) this.exportModalState = 'running';
       }
     }
-    return undefined;
   }
 
   private async renderOriginalForItem(item: BatchPhotoState, attempt: ExportAttempt,
@@ -5130,7 +5119,8 @@ struct Index {
     } finally { fs.closeSync(source); }
   }
 
-  private async runBatchExport(indices: number[]): Promise<void> {
+  private async runBatchExport(): Promise<void> {
+    const indices = this.exportSummary.exportableIndices.filter((idx: number) => !this.completedAlbumKeys.has(idx));
     if (indices.length === 0 || this.busy) return;
     if (this.predecodeTimer !== -1) {
       clearTimeout(this.predecodeTimer);
@@ -5142,9 +5132,10 @@ struct Index {
     this.batchExportCancelled = false;
     this.exportCancelledRemaining = false;
     this.exportModalState = 'running';
-    this.exportTotalSteps = indices.length;
-    this.exportCurrentStep = 0;
-    this.exportSavedCount = 0;
+    this.exportTotalSteps = this.exportSummary.exportableIndices.length;
+    const previouslySaved = this.completedAlbumKeys.size;
+    this.exportCurrentStep = previouslySaved + 1;
+    this.exportSavedCount = previouslySaved;
     this.exportFailedIndices = [];
     this.exportFailedCount = 0;
     this.exportFailedNamesText = '';
@@ -5169,102 +5160,139 @@ struct Index {
     const fastExport = isFastExport(quality);
     AppLog.record('batch export start count=' + indices.length + ' quality=' + quality);
 
-    for (let step = 0; step < indices.length; step++) {
-      if (this.batchExportCancelled || !this.editorActive) break;
-      const idx = indices[step];
-      const item = this.batchItems[idx];
-      if (!item || !canExportBatchItem(item)) continue;
-
-      this.exportCurrentStep = step + 1;
-      this.exportCurrentId = item.id;
-      this.exportCurrentName = item.name;
-      this.exportCurrentStockLabel = item.film ? this.shortName(this.filmProfile(item.film)) : '原图调整';
-      this.exportCurrentStage = '正在冲印';
-
-      const attempt = new ExportAttempt();
-      this.batchExportAttempt = attempt;
-      let print: image.PixelMap | undefined;
-      let framed: image.PixelMap | undefined;
-      let overlay: image.PixelMap | undefined;
-      let temp: string = '';
-
-      try {
-        attempt.nativeOperation = nativeEngine.beginOperation();
-        print = await this.renderOriginalForItem(item, attempt, fastExport);
-        if (!print || attempt.cancelled || this.batchExportCancelled) {
-          if (this.batchExportCancelled) break;
-          throw new Error('冲印未返回结果');
-        }
-
-        const border = this.borders.find((b: FrameBorder) => b.id === item.borderId) ?? NO_FRAME;
-        const framing = item.borderFramings.get(this.framingKey(border, item.geometry.angle));
-        if (border.id) {
-          this.exportCurrentStage = '添加胶片边框';
-          overlay = await loadBorderOverlay(ctx.resourceManager, border);
-          if (attempt.cancelled || this.batchExportCancelled) {
-            if (this.batchExportCancelled) break;
-            throw new Error('边框加载取消');
-          }
-          framed = await taskpool.execute(
-            new taskpool.Task(frameExport, print, border, overlay, this.borderFilm(item.film), framing),
-            taskpool.Priority.HIGH
-          ) as image.PixelMap;
-          if (attempt.cancelled || this.batchExportCancelled) {
-            if (this.batchExportCancelled) break;
-            throw new Error('边框合成取消');
-          }
-        }
-
-        this.exportCurrentStage = '写入相册';
-        const output = framed ?? print;
-        const expected = output.getImageInfoSync().size;
-        temp = ctx.cacheDir + '/print-' + util.generateRandomUUID() + '.' + extension;
-        const file = fs.openSync(temp, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE);
+    let targets: BatchAlbumTargets;
+    try {
+      targets = new BatchAlbumTargets(ctx);
+    } catch (err) {
+      this.exportModalError = '无法读取相册写入记录，请重试';
+      this.exportModalState = 'confirm';
+      this.busy = false;
+      AppLog.failure('batch album journal', err as BusinessError);
+      return;
+    }
+    try {
+      this.exportCurrentStage = '准备相册文件';
+      const library = photoAccessHelper.getPhotoAccessHelper(ctx);
+      for (const idx of indices) {
+        if (this.batchExportCancelled || !this.editorActive) break;
+        const item = this.batchItems[idx];
+        if (!item || !canExportBatchItem(item)) continue;
         try {
-          const packer = image.createImagePacker();
-          try { await packer.packToFile(output, file.fd, {format: mime, quality: 95}); }
-          finally { await packer.release(); }
-          if (attempt.cancelled || this.batchExportCancelled) break;
-          if (!fs.statSync(file.fd).size) throw new Error('图片编码结果为空');
-          const encoded = image.createImageSource(temp);
-          try {
-            const info = await encoded.getImageInfo();
-            const sameFormat = info.mimeType === mime ||
-              (['image/heic', 'image/heif'].includes(mime) && ['image/heic', 'image/heif'].includes(info.mimeType));
-            if (!sameFormat || info.size.width !== expected.width || info.size.height !== expected.height) {
-              throw new Error('编码后的图片格式或尺寸不一致');
-            }
-          } finally { await encoded.release(); }
-        } finally { fs.closeSync(file); }
-
-        const title = exportTitle(item.name, item.film, item.paper);
-        const savedName = await this.publishBatchExport(ctx, attempt, temp, extension, title);
-        if (savedName === undefined) break;
-
-        item.dirty = false;
-        item.exported = true;
-        if (idx === this.activeIndex) this.dirty = false;
-        this.exportSavedCount++;
-        this.bumpBatch();
-        AppReviewService.recordExport(ctx);
-        AppLog.record('batch export item ok idx=' + idx + ' file=' + savedName);
-      } catch (err) {
-        if (attempt.cancelled || this.batchExportCancelled) break;
-        this.exportFailedIndices.push(idx);
-        this.exportFailedCount = this.exportFailedIndices.length;
-        AppLog.failure('batch export item ' + item.name, err as BusinessError);
-      } finally {
-        nativeEngine.endOperation(attempt.nativeOperation);
-        if (this.batchExportAttempt === attempt) this.batchExportAttempt = undefined;
-        if (temp) {
-          try { fs.unlinkSync(temp); } catch (_) {}
+          await this.reserveBatchTarget(targets, idx, item, extension, library);
+        } catch (err) {
+          this.exportFailedIndices.push(idx);
+          this.exportFailedCount = this.exportFailedIndices.length;
+          AppLog.failure('batch album reserve ' + item.name, err as BusinessError);
         }
-        framed?.release();
-        print?.release();
-        overlay?.release();
       }
+      for (let step = 0; step < indices.length; step++) {
+        if (this.batchExportCancelled || !this.editorActive) break;
+        const idx = indices[step];
+        const item = this.batchItems[idx];
+        if (!item || this.exportFailedIndices.includes(idx) || !canExportBatchItem(item)) continue;
+
+        this.exportCurrentStep = previouslySaved + step + 1;
+        this.exportCurrentId = item.id;
+        this.exportCurrentName = item.name;
+        this.exportCurrentStockLabel = item.film ? this.shortName(this.filmProfile(item.film)) : '原图调整';
+        this.exportCurrentStage = '正在冲印';
+
+        const attempt = new ExportAttempt();
+        this.batchExportAttempt = attempt;
+        let print: image.PixelMap | undefined;
+        let framed: image.PixelMap | undefined;
+        let overlay: image.PixelMap | undefined;
+        let temp: string = '';
+
+        try {
+          attempt.nativeOperation = nativeEngine.beginOperation();
+          print = await this.renderOriginalForItem(item, attempt, fastExport);
+          if (!print || attempt.cancelled || this.batchExportCancelled) {
+            if (this.batchExportCancelled) break;
+            throw new Error('冲印未返回结果');
+          }
+
+          const border = this.borders.find((b: FrameBorder) => b.id === item.borderId) ?? NO_FRAME;
+          const framing = item.borderFramings.get(this.framingKey(border, item.geometry.angle));
+          if (border.id) {
+            this.exportCurrentStage = '添加胶片边框';
+            overlay = await loadBorderOverlay(ctx.resourceManager, border);
+            if (attempt.cancelled || this.batchExportCancelled) {
+              if (this.batchExportCancelled) break;
+              throw new Error('边框加载取消');
+            }
+            framed = await taskpool.execute(
+              new taskpool.Task(frameExport, print, border, overlay, this.borderFilm(item.film), framing),
+              taskpool.Priority.HIGH
+            ) as image.PixelMap;
+            if (attempt.cancelled || this.batchExportCancelled) {
+              if (this.batchExportCancelled) break;
+              throw new Error('边框合成取消');
+            }
+          }
+
+          this.exportCurrentStage = '写入相册';
+          const output = framed ?? print;
+          const expected = output.getImageInfoSync().size;
+          temp = ctx.cacheDir + '/print-' + util.generateRandomUUID() + '.' + extension;
+          const file = fs.openSync(temp, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE);
+          try {
+            const packer = image.createImagePacker();
+            try { await packer.packToFile(output, file.fd, {format: mime, quality: 95}); }
+            finally { await packer.release(); }
+            if (attempt.cancelled || this.batchExportCancelled) break;
+            if (!fs.statSync(file.fd).size) throw new Error('图片编码结果为空');
+            const encoded = image.createImageSource(temp);
+            try {
+              const info = await encoded.getImageInfo();
+              const sameFormat = info.mimeType === mime ||
+                (['image/heic', 'image/heif'].includes(mime) && ['image/heic', 'image/heif'].includes(info.mimeType));
+              if (!sameFormat || info.size.width !== expected.width || info.size.height !== expected.height) {
+                throw new Error('编码后的图片格式或尺寸不一致');
+              }
+            } finally { await encoded.release(); }
+          } finally { fs.closeSync(file); }
+
+          if (this.batchExportCancelled || !this.editorActive || !(await attempt.beginCommit())) break;
+          const started = Date.now();
+          const saved = await targets.write(idx, temp);
+          AppLog.record('batch export write ms=' + (Date.now() - started));
+
+          item.dirty = false;
+          item.exported = true;
+          if (idx === this.activeIndex) this.dirty = false;
+          this.completedAlbumKeys.set(idx, saved.key);
+          this.exportSavedCount = this.completedAlbumKeys.size;
+          this.bumpBatch();
+          AppReviewService.recordExport(ctx);
+          AppLog.record('batch export item ok idx=' + idx + ' file=' + saved.name);
+        } catch (err) {
+          if (attempt.cancelled || this.batchExportCancelled) break;
+          this.exportFailedIndices.push(idx);
+          this.exportFailedCount = this.exportFailedIndices.length;
+          AppLog.failure('batch export item ' + item.name, err as BusinessError);
+        } finally {
+          nativeEngine.endOperation(attempt.nativeOperation);
+          if (this.batchExportAttempt === attempt) this.batchExportAttempt = undefined;
+          if (temp) {
+            try { fs.unlinkSync(temp); } catch (_) {}
+          }
+          framed?.release();
+          print?.release();
+          overlay?.release();
+        }
+      }
+    } catch (err) {
+      this.exportFailedIndices = indices.filter((idx: number) => !this.completedAlbumKeys.has(idx));
+      AppLog.failure('batch album export', err as BusinessError);
+    } finally {
+      targets.closeAll();
     }
 
+    if (this.completedAlbumKeys.size === this.exportTotalSteps) {
+      try { targets.finish(Array.from(this.completedAlbumKeys.values())); }
+      catch (err) { AppLog.failure('batch album journal finish', err as BusinessError); }
+    }
     this.exportFailedCount = this.exportFailedIndices.length;
     this.exportFailedNamesText = this.exportFailedIndices
       .map((idx: number) => this.batchItems[idx]?.name ?? '')
@@ -6359,9 +6387,9 @@ struct Index {
           errorMessage: this.exportModalError,
           getCurrentThumb: () => this.getItemThumb(this.exportCurrentId),
           onSelectQuality: (q: ExportQuality) => { void this.selectExportQualityInline(q); },
-          onStartExport: () => { void this.runBatchExport(this.exportSummary.exportableIndices.slice()); },
+          onStartExport: () => { void this.runBatchExport(); },
           onResumeGrant: () => { this.resumeBatchGrant(); },
-          onRetryFailed: () => { void this.runBatchExport(this.exportFailedIndices.slice()); },
+          onRetryFailed: () => { void this.runBatchExport(); },
           onCancelExport: () => { this.cancelBatchExport(); },
           onClose: () => {
             if (this.exportModalState === 'confirm' || this.exportModalState === 'done') {
