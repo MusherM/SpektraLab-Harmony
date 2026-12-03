@@ -1858,7 +1858,7 @@ struct Index {
               this.borderSourceRevision++;
             }
             if (wantTone && hasToneAdjustments(this.tone) && !this.tonedFull) {
-              const toneSource = this.preview ?? this.original;
+              const toneSource = this.untonedFull();
               if (toneSource) {
                 const version = this.toneVersion;
                 const sentTone = this.tone.slice();
@@ -1866,7 +1866,7 @@ struct Index {
                 const nextToned = await this.renderToneOnPixelMap(toneSource, sentTone, priority);
                 const currentBaseKey = this.preview && this.stagePreviewKey ? this.stagePreviewKey : 'orig';
                 if (!isAlive() || this.tonedFull || this.toneRendering || version !== this.toneVersion ||
-                  currentBaseKey !== baseKey || (this.preview ?? this.original) !== toneSource) {
+                  currentBaseKey !== baseKey || this.untonedFull() !== toneSource) {
                   nextToned.release();
                   return false;
                 }
@@ -2742,7 +2742,7 @@ struct Index {
   private hasGeometry(): boolean { return this.geometry.angle !== 0 || hasCrop(this.geometry); }
 
   private untonedFull(): image.PixelMap | undefined {
-    return this.preview ?? this.original;
+    return this.hasMaterials() ? this.preview : this.original;
   }
 
   private untonedDisplayBase(): image.PixelMap | undefined {
@@ -2764,7 +2764,7 @@ struct Index {
   }
 
   private activeColorFilter(): ColorFilter {
-    if (!this.compare && this.toneDragging && !this.framed && hasToneAdjustments(this.tone)) {
+    if (!this.compare && this.toneDragging && !this.framed && this.untonedFull() && hasToneAdjustments(this.tone)) {
       return new ColorFilter(buildToneColorMatrix(this.tone[0], this.tone[1], this.tone[2], 1));
     }
     return IDENTITY_COLOR_FILTER;
@@ -4352,7 +4352,8 @@ struct Index {
         }
         const nextToned = await this.renderToneOnPixelMap(baseSource, sentTone);
         const currentBaseKey = this.preview && this.stagePreviewKey ? this.stagePreviewKey : 'orig';
-        if (!this.editorActive || this.stagePhotoId !== activePhotoId || currentBaseKey !== basePreviewKey) {
+        if (!this.editorActive || this.stagePhotoId !== activePhotoId || currentBaseKey !== basePreviewKey ||
+          this.untonedFull() !== baseSource) {
           nextToned.release();
           break;
         }
