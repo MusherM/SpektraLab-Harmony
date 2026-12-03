@@ -604,6 +604,7 @@ struct Index {
   }
   @State private rendering: boolean = false;
   private renderInFlight: boolean = false;
+  private previewMarkDirty: boolean = true;
   private previewOperation: number = 0;
   @State private matched: boolean = false;
   @State private values: number[] = [0, 1, 1, 1];
@@ -1806,9 +1807,11 @@ struct Index {
       } else {
         this.activeHydrationPhotoId = targetId;
         const priority = silent ? taskpool.Priority.MEDIUM : taskpool.Priority.HIGH;
-        const derivedPromise = (async (): Promise<boolean> => {
+        const derivedPromise: Promise<boolean> = Promise.resolve().then(async (): Promise<boolean> => {
+          const isCurrent = (): boolean => isAlive() && this.activeHydrationDerivedPromise === derivedPromise;
           let operation = 0;
           try {
+            if (!isCurrent()) return false;
             if (this.hasMaterials() && !this.preview && this.input && this.assets) {
               const renderVersion = this.version;
               const renderFilm = this.goodFilm || this.film;
@@ -1844,7 +1847,7 @@ struct Index {
                   this.goodFilm ? this.goodValues : this.values
                 )
                 : '';
-              if (!isAlive() || this.preview || this.rendering || renderVersion !== this.version ||
+              if (!isCurrent() || this.preview || this.rendering || renderVersion !== this.version ||
                 currentRenderKey !== wantRenderKey) {
                 nextPreview.release();
                 return false;
@@ -1853,7 +1856,7 @@ struct Index {
               if (this.hasGeometry() && !this.croppedPreview) {
                 try { nextCroppedPreview = editedPhoto(nextPreview, this.geometry); } catch (_) {}
               }
-              if (!isAlive() || this.preview || this.rendering || renderVersion !== this.version) {
+              if (!isCurrent() || this.preview || this.rendering || renderVersion !== this.version) {
                 nextCroppedPreview?.release();
                 nextPreview.release();
                 return false;
@@ -1876,7 +1879,7 @@ struct Index {
                 const baseKey = this.preview && this.stagePreviewKey ? this.stagePreviewKey : 'orig';
                 const nextToned = await this.renderToneOnPixelMap(toneSource, sentTone, priority);
                 const currentBaseKey = this.preview && this.stagePreviewKey ? this.stagePreviewKey : 'orig';
-                if (!isAlive() || this.tonedFull || this.toneRendering || version !== this.toneVersion ||
+                if (!isCurrent() || this.tonedFull || this.toneRendering || version !== this.toneVersion ||
                   !hasToneAdjustments(this.tone) || toneCacheKey(this.tone) !== sentToneKey ||
                   currentBaseKey !== baseKey || this.untonedFull() !== toneSource) {
                   nextToned.release();
@@ -1886,7 +1889,7 @@ struct Index {
                 if (this.hasGeometry() && !this.croppedToned) {
                   try { nextCroppedToned = editedPhoto(nextToned, this.geometry); } catch (_) {}
                 }
-                if (!isAlive() || this.tonedFull || this.toneRendering || version !== this.toneVersion ||
+                if (!isCurrent() || this.tonedFull || this.toneRendering || version !== this.toneVersion ||
                   !hasToneAdjustments(this.tone) || toneCacheKey(this.tone) !== sentToneKey) {
                   nextCroppedToned?.release();
                   nextToned.release();
@@ -1910,14 +1913,14 @@ struct Index {
               nativeEngine.endOperation(operation);
               if (this.activeHydrationDerivedOp === operation) this.activeHydrationDerivedOp = 0;
             }
-            if (gen === this.activeHydrationGen && this.activeHydrationPhotoId === targetId) {
+            if (this.activeHydrationDerivedPromise === derivedPromise) {
               this.activeHydrationDerivedPromise = undefined;
             }
             if (this.editorActive && this.isBatch() && this.preloadTimer === -1) {
               this.queueBatchPrecomputePump(this.preloadGen);
             }
           }
-        })();
+        });
         this.activeHydrationDerivedPromise = derivedPromise;
         await derivedPromise;
       }
@@ -4180,19 +4183,20 @@ struct Index {
     this.matched = false;
     this.rendering = true;
     this.message = '正在冲印';
+    this.previewMarkDirty = markDirty;
     if (this.renderInFlight) return;
     this.renderInFlight = true;
-    if (!this.input) {
-      const ok = await this.ensureActiveStageHydrated({ needInput: true, needOriginal: true });
-      if (!ok || !this.editorActive || !this.rendering || !this.input || !this.hasMaterials()) {
-        this.renderInFlight = false;
-        this.rendering = false;
-        if (this.message === '正在冲印') this.message = '';
-        return;
-      }
-    }
-    while (this.editorActive && this.rendering && this.input && this.hasMaterials()) {
+    while (this.editorActive && this.rendering && this.hasStagePhoto() && this.hasMaterials()) {
       const version = this.version;
+      if (!this.input) {
+        const ok = await this.ensureActiveStageHydrated({ needInput: true, needOriginal: true }).catch(() => false);
+        if (version !== this.version) continue;
+        if (!ok || !this.editorActive || !this.rendering || !this.input || !this.hasMaterials()) {
+          if (this.message === '正在冲印') this.message = '';
+          break;
+        }
+      }
+      const markDirtyForRender = this.previewMarkDirty;
       const sentValues = this.values.slice();
       const operation = nativeEngine.beginOperation();
       this.previewOperation = operation;
@@ -4246,11 +4250,11 @@ struct Index {
         this.stageFramedKey = this.framed ? this.currentStageFramedKey() : '';
         this.borderSourceRevision++;
         AppLog.record('render complete');
-        if (markDirty) this.dirty = true;
+        if (markDirtyForRender) this.dirty = true;
         const active = this.activeItem();
         if (active && active.uri === this.sourceUri) {
           active.dirty = this.dirty;
-          if (markDirty) active.exported = false;
+          if (markDirtyForRender) active.exported = false;
           this.bumpBatch();
         }
         this.updateActiveLookThumb();
