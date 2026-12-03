@@ -1,0 +1,30 @@
+{
+  "version": "2.1.0",
+  "version_code": 16,
+  "previous_version": "2.0.0",
+  "source": "410a4ef42f261829858a9c2d03665cf531b988fc",
+  "checked_at_beijing": "2026-12-03 09:18",
+  "reviewed_commit": "422e9c735088b1a28ca1663d71ec73a47fd82aac",
+  "review_findings": [
+    4778524654,
+    4778524660,
+    4778524664
+  ],
+  "validation": {
+    "rules_passed": 16,
+    "cache_fault_injection": "passed",
+    "vulkan_spirv_modules_validated": 4,
+    "raw_orientation": "5 passed",
+    "device_install": "passed",
+    "device_launch": "locked",
+    "grain_device_comparison": "pending"
+  },
+  "digests": {
+    "release 未签名 HAP": "6c55cfa4cd4432ec75dae75870634a2b5580b7f53e1e9974d5aa53197a9b9739",
+    "发行签名 APP": "727d1c29c9f64a28e8aa6c13dfca0baed51258f6a13698e617aee18c19ce8cf6",
+    "中文更新日志": "e07ad05a8af89620a3f172d08972da2c7764751e219d83a4db262a57c24d98c2",
+    "RAW 方向验收记录": "387958b0815e82bd64650ae98380ea633762745b89781aa4e231f44fc2e7151f",
+    "完整材料清单": "94da77c911ca859e34a75a8759f46aeff7c955fd50f9036ec67759e192987c6d",
+    "边框资源清单": "80d498bef7d7d9edad1bd4eadb7d780bcd2b9f4bb38aaf5b62b512d8eafe11d7"
+  }
+}
