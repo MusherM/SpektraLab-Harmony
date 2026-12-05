@@ -31,9 +31,27 @@ export class BatchAlbumTargets {
   constructor(ctx: common.UIAbilityContext) {
     this.cacheDir = ctx.cacheDir;
     this.store = preferences.getPreferencesSync(ctx, { name: 'batch-album-targets' });
-    this.pending = Object.keys(this.store.getAllSync())
-      .filter((key: string) => key.startsWith('target-'))
-      .map((key: string) => JSON.parse(this.store.getSync(key, '') as string) as PendingTarget);
+    this.pending = [];
+    let discarded = false;
+    for (const key of Object.keys(this.store.getAllSync())) {
+      if (!key.startsWith('target-')) continue;
+      const value = this.store.getSync(key, '');
+      try {
+        const record = JSON.parse(value as string) as PendingTarget;
+        if (record && record.key === key && typeof record.source === 'string' &&
+          typeof record.name === 'string' && typeof record.uri === 'string' && record.uri.length > 0 &&
+          (record.staged === undefined || typeof record.staged === 'string') &&
+          (record.recipe === undefined || typeof record.recipe === 'string')) {
+          this.pending.push(record);
+          continue;
+        }
+      } catch (_) {
+        // A malformed entry must not prevent recovery of the other destinations.
+      }
+      this.store.deleteSync(key);
+      discarded = true;
+    }
+    if (discarded) this.store.flushSync();
   }
 
   // Only files created by the batch encoder may be retained or unlinked here.
@@ -82,6 +100,9 @@ export class BatchAlbumTargets {
       file = await fs.open(uri, fs.OpenMode.READ_WRITE);
     }
     if (!file) throw new Error('未能打开相册目标');
+    if (!pending.recipe && recipe && !pending.staged) {
+      pending.recipe = recipe;
+    }
     this.used.add(pending.uri);
     this.open.set(index, { pending: pending, file: file });
   }
@@ -118,6 +139,15 @@ export class BatchAlbumTargets {
         fs.fsyncSync(fd);
       } catch (err) {
         fs.truncateSync(fd, 0);
+        // The empty reservation can take the next encoding of this source and name.
+        const failedStage = target.pending.staged;
+        target.pending.staged = undefined;
+        target.pending.recipe = undefined;
+        this.store.putSync(target.pending.key, JSON.stringify(target.pending));
+        this.store.flushSync();
+        if (failedStage && this.ownsStage(failedStage)) {
+          try { fs.unlinkSync(failedStage); } catch (_) {}
+        }
         throw err as Error;
       }
     }

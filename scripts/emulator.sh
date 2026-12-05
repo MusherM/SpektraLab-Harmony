@@ -261,7 +261,7 @@ cmd_start() {
     -instancePath "$EMU_INSTANCE_PATH" \
     -imageRoot "$EMU_IMAGE_ROOT" \
     -bootMode coldboot \
-    "${extra_args[@]}" \
+    ${extra_args[@]+"${extra_args[@]}"} \
     >/tmp/spektralab-emulator.out 2>&1 </dev/null &
 
   local target=""

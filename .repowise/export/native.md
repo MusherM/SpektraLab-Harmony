@@ -80,3 +80,7 @@ sequenceDiagram
 ## 模块连接
 
 - 调用方：`scripts/`
+
+### RAW 导出
+
+[LibRaw 构建配置](native_app-libraw.cmake.md) 支持 HE/HE*。完整 RAW 导出可以将解码像素压成 16 位 RGB 上传，Vulkan 后端将其归一化。超过 400 万像素时，应用按 256 行分条冲印；导出会话在处理后释放已消费的中间图像。

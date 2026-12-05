@@ -641,7 +641,7 @@ struct Index {
     return this.films.find((stock: Stock) => stock.id === id)!;
   }
 
-  // Native full-resolution exports automatically enable 256-row striping above 26 MP.
+  // Native full-resolution exports automatically enable 256-row striping above 4 MP.
   private paramsFor(film: string, paper: string, linear: boolean, values: number[]): string {
     return JSON.stringify({ product_defaults: true, film_stock: film, print_stock: paper, scan_film: this.filmProfile(film).reversal,
       exposure_compensation_ev: values[0], grain_active: true, grain_amount: values[1],
@@ -4985,6 +4985,7 @@ struct Index {
   }
 
   private async selectExportQualityInline(quality: ExportQuality): Promise<void> {
+    if (this.exportModalState !== 'confirm' && this.exportModalState !== 'ready') return;
     const normalized = normalizeExportQuality(quality);
     if (this.exportQuality === normalized) return;
     this.exportQuality = normalized;
@@ -5055,7 +5056,7 @@ struct Index {
   }
 
   private async reserveBatchTarget(targets: BatchAlbumTargets, index: number, item: BatchPhotoState,
-    extension: string, library: photoAccessHelper.PhotoAccessHelper): Promise<void> {
+    extension: string, library: photoAccessHelper.PhotoAccessHelper, quality: ExportQuality): Promise<void> {
     const title = exportTitle(item.name, item.film, item.paper);
     const border = this.borders.find((b: FrameBorder) => b.id === item.borderId) ?? NO_FRAME;
     const framing = item.borderFramings.get(this.framingKey(border, item.geometry.angle));
@@ -5065,7 +5066,7 @@ struct Index {
       const info = fs.statSync(identity.fd);
       sourceVersion = info.size + '/' + info.mtime;
     } finally { fs.closeSync(identity); }
-    const recipe = JSON.stringify([sourceVersion, this.exportQuality, item.film, item.paper, item.values,
+    const recipe = JSON.stringify([sourceVersion, quality, item.film, item.paper, item.values,
       item.tone, item.geometry, item.borderId, framing]);
     while (!this.batchExportCancelled && this.editorActive) {
       try {
@@ -5319,7 +5320,7 @@ struct Index {
         this.exportCurrentStep = this.exportSavedCount + 1;
         this.exportCurrentStage = '写入相册';
         try {
-          await this.reserveBatchTarget(targets, idx, item, extension, library);
+          await this.reserveBatchTarget(targets, idx, item, extension, library, quality);
           // A successful reservation must be filled even when Stop arrives during createAsset.
           // If authorization was cancelled before reservation there is no destination.
           if (!targets.has(idx)) break;

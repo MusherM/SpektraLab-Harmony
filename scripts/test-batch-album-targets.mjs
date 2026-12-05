@@ -55,7 +55,11 @@ try {
   first.closeAll();
   nodeFs.writeFileSync(join(root, 'asset-2'), bytes.subarray(0, 98000));
 
+  journal.set('target-broken', '{');
+  journal.set('target-empty', 'null');
+  journal.set('target-invalid', JSON.stringify({key:'target-invalid', source:12}));
   const recovered = new Album({});
+  assert.equal(journal.size, 3);
   const keys = [];
   for (let i = 0; i < 3; i++) {
     await recovered.reserve(i, 'source-' + i, 'photo', 'jpg', library);
@@ -82,19 +86,23 @@ try {
   assert.deepEqual(nodeFs.readFileSync(join(root, 'asset-4')), foreign);
 
   // A failed copy must leave an empty, reusable target even after some bytes reached it.
-  const retry = new Album({});
-  await retry.reserve(0, 'source-0', 'photo', 'jpg', library);
+  const failedStage = join(root, 'batch-stage-00000000-0000-0000-0000-000000000002.jpg');
+  nodeFs.copyFileSync(file, failedStage);
+  const retry = new Album({cacheDir:root});
+  await retry.reserve(0, 'source-0', 'photo', 'jpg', library, 'old quality');
   const copy = fs.copyFile;
   fs.copyFile = async (_, fd) => {
     nodeFs.writeSync(fd, bytes.subarray(0, 80000));
     throw new Error('storage full');
   };
-  await assert.rejects(retry.write(0, file), /storage full/);
+  await assert.rejects(retry.write(0, failedStage), /storage full/);
   assert.equal(nodeFs.statSync(join(root, 'asset-5')).size, 0);
+  assert.deepEqual(retry.retainedStages(), []);
+  assert.equal(nodeFs.existsSync(failedStage), false);
   retry.closeAll();
   fs.copyFile = copy;
   const restarted = new Album({});
-  await restarted.reserve(0, 'source-0', 'photo', 'jpg', library);
+  await restarted.reserve(0, 'source-0', 'photo', 'jpg', library, 'new quality');
   restarted.finish([(await restarted.write(0, file)).key]);
   assert.equal(created, 5);
   assert.deepEqual(nodeFs.readFileSync(join(root, 'asset-5')), bytes);

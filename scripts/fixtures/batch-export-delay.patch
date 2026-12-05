@@ -21,6 +21,6 @@
 +            }
 +          }
 +          if (this.batchExportCancelled) break;
-           await this.reserveBatchTarget(targets, idx, item, extension, library);
+           await this.reserveBatchTarget(targets, idx, item, extension, library, quality);
            // A successful reservation must be filled even when Stop arrives during createAsset.
            // If authorization was cancelled before reservation there is no destination.

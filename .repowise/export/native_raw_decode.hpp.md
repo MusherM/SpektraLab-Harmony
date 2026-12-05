@@ -29,14 +29,14 @@
 
 ## 变更历史
 
-历史共有 2 次提交，近 90 天有 2 次。 最近一次提交于 2026-11-25。 **Musher** 编写了当前 65% 的代码行（占提交数的 50%）。
+历史共有 3 次提交，近 90 天有 3 次。 最近一次提交于 2026-12-03。 **Musher** 编写了当前 73% 的代码行（占提交数的 67%）。
 
 ## 共同变更
 
 与本文件常在同一提交中一并修改、但彼此没有直接导入关系的文件。
 
-- `entry/src/main/cpp/types/libspektralab/index.d.ts`: 共同提交 2 次 (最近一次共同修改于 2026-11-25)
-- `entry/src/main/ets/entryability/EntryAbility.ets`: 共同提交 2 次 (最近一次共同修改于 2026-11-25)
-- `entry/src/main/ets/pages/Index.ets`: 共同提交 2 次 (最近一次共同修改于 2026-11-25)
-- `entry/src/main/ets/pages/Settings.ets`: 共同提交 2 次 (最近一次共同修改于 2026-11-25)
-- `native/raw_display.hpp`: 共同提交 2 次 (最近一次共同修改于 2026-11-25)
+- `entry/src/main/ets/entryability/EntryAbility.ets`: 共同提交 3 次 (最近一次共同修改于 2026-12-03)
+- `entry/src/main/ets/pages/Index.ets`: 共同提交 3 次 (最近一次共同修改于 2026-12-03)
+- `entry/src/main/ets/pages/Settings.ets`: 共同提交 3 次 (最近一次共同修改于 2026-12-03)
+- `entry/src/main/cpp/types/libspektralab/index.d.ts`: 共同提交 3 次 (最近一次共同修改于 2026-12-03)
+- `native/render_quality.cpp`: 共同提交 2 次 (最近一次共同修改于 2026-12-03)

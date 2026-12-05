@@ -34,7 +34,7 @@
 
 素材文件名检查通过 `test-material-filenames.mjs` 使用 `material-filenames.mjs` 中的名称、导出标题和文件名配对规则。后者导入应用共享的 `MaterialNames.ets`，因此修改素材命名规则时，可以从这组脚本追踪检查入口与共享定义。`scripts/material-filenames.mjs`
 
-RAW 方向检查使用 LibRaw 和应用共享的 ArkTS 方向规则检查真实 RAW 文件。`raw_orientation.py` 指向 `RawOrientationRules.ets` 和 `raw-orientation-host.mjs`，并指定 LibRaw 版本为 `0.22.2`。`scripts/raw_orientation.py:16-19`
+RAW 方向测试通过原生测试程序读取 LibRaw 版本，要求与应用相同的 0.23.0-Snapshot202611。CI 检查四种公开机型，发行验收另含华为 DNG。见 [方向验证](scripts_raw_orientation.py.md) 与 [源码准备](scripts_setup-libraw.sh.md)。
 
 来源：`material-filenames.mjs`, `test-material-filenames.mjs`, `raw_orientation.py`
 
@@ -56,3 +56,7 @@ RAW 方向检查使用 LibRaw 和应用共享的 ArkTS 方向规则检查真实 
 ## 模块连接
 
 - 依赖：仓库根目录, `entry/src/main/ets/common/`, `external:node:assert/`, `native/`
+
+### 集成回归
+
+生成材料目录 stocks.json 后，使用 [主机测试入口](scripts_test-host.sh.md) 运行规则、RAW 显示和冲印画质隔离测试。设备导出与相册回读的运行条件见 [回归验收](../../dev/testing/README.md)。

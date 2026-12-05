@@ -18,7 +18,8 @@ async function scenario(mode) {
   const open = new Set(), writes = [], failures = [];
   let finalized = false;
   class Targets {
-    async reserve(i) {
+    async reserve(i, source, title, extension, library, recipe) {
+      assert.equal(JSON.parse(recipe)[1], 'HIGH');
       if (!grantValid || (i === 3 && deny)) throw Object.assign(new Error('permission'), {code:201});
       open.add(i);
     }
@@ -36,7 +37,7 @@ async function scenario(mode) {
   const deps = {
     BatchAlbumTargets:Targets, exportTitle:()=>'test', isGalleryPermissionError:code=>code===201,
     photoAccessHelper:{getPhotoAccessHelper:()=>({})}, AppLog:{record:noop,failure:(where,e)=>failures.push([where,e.message])},
-    exportMime:()=> 'image/jpeg', exportExtension:()=> 'jpg', normalizeExportQuality:noop, isFastExport:()=>false,
+    exportMime:()=> 'image/jpeg', exportExtension:()=> 'jpg', normalizeExportQuality:q=>q, isFastExport:()=>false,
     ExportAttempt:class {beginCommit(){return true;}}, nativeEngine:{beginOperation:noop,endOperation:noop},
     canExportBatchItem:()=>true, NO_FRAME:{id:''}, util:{generateRandomUUID:()=> 'temp'},
     fs:{OpenMode:{},openSync:()=>({fd:1}),statSync:()=>({size:20}),closeSync:noop,unlinkSync:noop},
@@ -47,11 +48,14 @@ async function scenario(mode) {
   const Page = new Function(...Object.keys(deps), classCode + '\nreturn Page;')(...Object.values(deps));
   const items = Array.from({length:20}, (_,id)=>({id, name:String(id), geometry:{angle:0}, borderFramings:new Map()}));
   const ui = Object.assign(new Page(), {
-    exportSummary:{exportableIndices:items.map(x=>x.id)}, completedAlbumKeys:new Map(), predecodeTimer:-1,
+    exportQuality:"HIGH", exportSummary:{exportableIndices:items.map(x=>x.id)}, completedAlbumKeys:new Map(), predecodeTimer:-1,
     editorActive:true, batchItems:items, borders:[], cancelBatchPreload:noop, evictAllInactivePhotoCache:noop,
     getUIContext:()=>({getHostContext:()=>({})}), bumpBatch:noop, framingKey:noop,
     async renderOriginalForItem(item) {
-      if (item.id === 9) grantValid = false;
+      if (item.id === 9) {
+        grantValid = false;
+        this.exportQuality = 'FAST';
+      }
       return {getImageInfoSync:()=>({size}),release:noop};
     }
   });
