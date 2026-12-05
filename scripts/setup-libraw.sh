@@ -24,28 +24,35 @@ url="https://github.com/LibRaw/LibRaw.git"
 source="$deps/LibRaw-${commit:0:12}"
 
 verify_tree() {   # $1 = a checkout; succeeds only on the pinned commit+tree, clean
-    local dir="$1"
+    local dir="$1" status
     [[ "$(git -C "$dir" rev-parse HEAD)" == "$commit" ]] || return 1
     [[ "$(git -C "$dir" rev-parse 'HEAD^{tree}')" == "$tree" ]] || return 1
-    [[ -z "$(git -C "$dir" status --porcelain --ignored)" ]] || return 1
+    status=$(git -C "$dir" status --porcelain --ignored --untracked-files=all) || return 1
+    [[ -z "$status" ]] || return 1
     [[ -f "$dir/src/decoders/nikonhe.cpp" ]] || return 1
 }
 
-if [[ -d "$source/.git" ]]; then
-    verify_tree "$source" || { echo "LibRaw at $source is not the pinned, clean tree; not touched." >&2; exit 1; }
-else
-    rm -rf "$source.partial"
-    mkdir -p "$source.partial"
-    git -C "$source.partial" init --quiet
-    git -C "$source.partial" remote add origin "$url"
-    git -C "$source.partial" fetch --quiet --depth 1 origin "$commit"
-    git -C "$source.partial" checkout --quiet FETCH_HEAD
-    if ! verify_tree "$source.partial"; then
-        rm -rf "$source.partial"
-        echo "Fetched LibRaw does not match the pinned commit/tree." >&2
-        exit 1
-    fi
-    mv "$source.partial" "$source"
-fi
+if [[ ! -e "$source" ]]; then
+    partial=$(mktemp -d "$deps/.libraw.XXXXXXXX")
+    trap 'rm -rf "$partial"' EXIT
+    git -C "$partial" init --quiet
+    git -C "$partial" remote add origin "$url"
+    git -C "$partial" fetch --quiet --depth 1 origin "$commit"
+    git -C "$partial" checkout --quiet FETCH_HEAD
+    verify_tree "$partial" || { echo "Fetched LibRaw failed verification." >&2; exit 1; }
+    # os.rename publishes the checkout atomically without nesting it in a
+    # directory created by another builder.
+    uv run --no-project python - "$partial" "$source" <<'PYTHON'
+import errno
+import os
+import sys
 
+try:
+    os.rename(*sys.argv[1:])
+except OSError as error:
+    if error.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+        raise
+PYTHON
+fi
+verify_tree "$source" || { echo "LibRaw at $source failed verification." >&2; exit 1; }
 echo "$source"

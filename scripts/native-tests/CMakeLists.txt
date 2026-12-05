@@ -22,3 +22,6 @@ add_executable(test_raw_worker
 target_compile_features(test_raw_worker PRIVATE cxx_std_20)
 target_include_directories(test_raw_worker PRIVATE "${engine}/src")
 target_link_libraries(test_raw_worker PRIVATE spk_libraw Threads::Threads)
+
+add_executable(raw_orientation_preview raw-orientation-preview.cpp)
+target_link_libraries(raw_orientation_preview PRIVATE spk_libraw)
