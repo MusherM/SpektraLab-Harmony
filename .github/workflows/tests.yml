@@ -72,8 +72,6 @@ jobs:
           ref: ${{ env.ENGINE_REVISION }}
           path: .build/engine
           sparse-checkout: |
-            engine/setup-libraw.sh
-            engine/cmake/LibRaw.cmake
             engine/src/io
           sparse-checkout-cone-mode: false
           persist-credentials: false
@@ -92,7 +90,7 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y libjpeg-dev
           fi
-          libraw_source=$(bash .build/engine/engine/setup-libraw.sh .build/deps | tail -n 1)
+          libraw_source=$(bash scripts/setup-libraw.sh .build/deps | tail -n 1)
           cmake -S scripts/native-tests -B .build/raw-worker -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DSPEKTRALAB_SOURCE_DIR="$PWD/.build/engine" \

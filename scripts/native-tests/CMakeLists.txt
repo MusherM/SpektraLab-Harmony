@@ -3,13 +3,13 @@ project(SpektraLabRawTests LANGUAGES CXX)
 
 set(SPEKTRALAB_SOURCE_DIR "" CACHE PATH "Pinned SpektraLab checkout")
 set(engine "${SPEKTRALAB_SOURCE_DIR}/engine")
-if(NOT EXISTS "${engine}/cmake/LibRaw.cmake")
+if(NOT EXISTS "${engine}/src/io/raw_decoder.cpp")
     message(FATAL_ERROR "Set SPEKTRALAB_SOURCE_DIR to the pinned checkout")
 endif()
 
 find_package(Threads REQUIRED)
 find_package(JPEG REQUIRED)
-include("${engine}/cmake/LibRaw.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/../../native/app-libraw.cmake")
 target_compile_definitions(spk_libraw PUBLIC USE_JPEG USE_X3FTOOLS)
 target_link_libraries(spk_libraw PUBLIC JPEG::JPEG)
 

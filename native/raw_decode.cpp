@@ -12,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <thread>
 #ifdef _OPENMP
@@ -192,15 +193,24 @@ spk::io::DecodedRaw decode_opened(std::unique_ptr<ObservingLibRaw> raw, uint64_t
         throw std::runtime_error("RAW source is truncated before image data");
 
     const char* decoder_fn = raw->unpack_function_name();
-    if (decoder_fn && std::strstr(decoder_fn, "nikon_he_load_raw") != nullptr) {
+    const bool nikon_he = decoder_fn && std::strstr(decoder_fn, "nikon_he_load_raw") != nullptr;
+
+    auto t_unpack = Clock::now();
+    int unpack_status = LIBRAW_SUCCESS;
+    try {
+        unpack_status = raw->unpack();
+    } catch (const std::bad_alloc&) {
+        // The HE/HE* decoder needs roughly 8 bytes of working memory per pixel.
+        throw std::runtime_error("RAW unpack: not enough memory to decode this photo");
+    }
+    if (unpack_status != LIBRAW_SUCCESS && nikon_he) {
         const auto& model = raw->imgdata.idata.model;
         throw std::runtime_error("RAW unpack (" +
             std::string(std::begin(model), std::find(std::begin(model), std::end(model), '\0')) +
-            "): Nikon HE/HE* compression is not supported by bundled LibRaw " + LibRaw::version());
+            "): Nikon HE/HE* RAW could not be decoded by bundled LibRaw " + LibRaw::version() +
+            " (" + libraw_strerror(unpack_status) + ")");
     }
-
-    auto t_unpack = Clock::now();
-    check(raw->unpack(), "unpack");
+    check(unpack_status, "unpack");
     const double unpack_ms = elapsed_ms(t_unpack);
     if (raw->error_count() != 0) throw std::runtime_error("RAW unpack: decoder reported corrupt data");
 

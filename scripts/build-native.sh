@@ -9,13 +9,13 @@ rev=445e314e28b9b455d2457471fadaffd28c07270b
 [[ $(git -C "$SPEKTRALAB_SOURCE_DIR" rev-parse HEAD) == "$rev" ]]
 git -C "$SPEKTRALAB_SOURCE_DIR" diff --quiet HEAD --
 [[ -x "$GLSLANG" ]]
-raw_source=$(bash "$SPEKTRALAB_SOURCE_DIR/engine/setup-libraw.sh" "${SPEKTRALAB_DEPS_DIR:-$root/.build/deps}" | tail -1)
+raw_source=$(bash "$root/scripts/setup-libraw.sh" "${SPEKTRALAB_DEPS_DIR:-$root/.build/deps}" | tail -1)
 jpeg_source=$(bash "$root/scripts/setup-jpeg.sh" "${SPEKTRALAB_DEPS_DIR:-$root/.build/deps}" | tail -1)
 cm="$sdk/build-tools/cmake/bin/cmake"
 "$cm" -S "$root/native" -B "$build" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$sdk/build/cmake/ohos.toolchain.cmake" \
   -DOHOS_ARCH=arm64-v8a -DOHOS_STL=c++_static -DCMAKE_BUILD_TYPE=Release \
-  -DSPEKTRALAB_BUILD_NATIVE_RAW=ON -DSPEKTRALAB_LIBRAW_OPENMP=ON -DSPEKTRALAB_LIBRAW_SOURCE="$raw_source" \
+  -DSPEKTRALAB_BUILD_NATIVE_RAW=OFF -DSPEKTRALAB_LIBRAW_OPENMP=ON -DSPEKTRALAB_LIBRAW_SOURCE="$raw_source" \
   -DOpenMP_CXX_FLAGS=-fopenmp -DOpenMP_CXX_LIB_NAMES=omp \
   -DOpenMP_omp_LIBRARY="$sdk/llvm/lib/aarch64-linux-ohos/libomp.a" \
   -DSPEKTRALAB_JPEG_SOURCE="$jpeg_source" \

@@ -15,6 +15,7 @@ import { exportMime, exportExtension } from '../common/ExportFormat';
 import { ExportQuality, isFastExport, normalizeExportQuality } from '../common/ExportQuality';
 import { straightPhotoPixels } from '../common/PhotoPixels';
 import { rawPreviewRotation, orientedPixelMap } from '../common/RawOrientation';
+import { rawDecodeHint, keepsRawReason } from '../common/RawDecodeRules';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { image } from '@kit.ImageKit';
@@ -2576,7 +2577,8 @@ struct Index {
             AppLog.record('RAW decoded bytes=' + fs.statSync(file.fd).size + ' ' + (frame.rawInfo ?? ''));
           } catch (err) {
             if (!this.currentImport(revision)) return;
-            if (knownRaw) throw new Error((err as BusinessError).message ?? String(err));
+            const rawReason = (err as BusinessError).message ?? String(err);
+            if (keepsRawReason(knownRaw, rawReason)) throw new Error(rawReason);
             frame = await this.readPhoto(file.fd, true, () => !this.currentImport(revision));
           }
         }
@@ -2658,7 +2660,9 @@ struct Index {
       if (!this.currentImport(revision)) return;
       item.failedLoad = true;
       this.bumpBatch();
-      this.message = this.isBatch() ? '无法处理这张照片，请切换其他照片或移出本组' : '无法处理这张照片，请选择其他照片';
+      const reason = (err as BusinessError).message ?? String(err);
+      this.message = rawDecodeHint(reason) ||
+        (this.isBatch() ? '无法处理这张照片，请切换其他照片或移出本组' : '无法处理这张照片，请选择其他照片');
       AppLog.failure('import', err as BusinessError); console.error('SpektraLab import: ' + String(err));
     } finally {
       nativeEngine.endOperation(operation);
