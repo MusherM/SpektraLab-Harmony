@@ -27,5 +27,15 @@ int main() {
     assert(std::isfinite(display_gain(gray)));
     display_pixel(gray.data(), after, gain);
     assert(after[0] == 0 && after[3] == 255);
+    // The production OpenMP branch starts at 65536 pixels. A partial trailing
+    // pixel and one saturated outlier must not affect the percentile.
+    for (size_t count : {65535u, 65536u, 65537u}) {
+        std::vector<float> frame(count * 3 + 2, 0.25f);
+        frame[0] = frame[1] = frame[2] = 1.0f;
+        frame[3] = std::numeric_limits<float>::infinity();
+        assert(display_gain(frame) == gain);
+    }
+    assert(display_gain({}) == 1.0);
+    assert(display_gain({0.8f, 0.8f}) == 1.0);
     std::cout << "RAW display: black, midtone, white, noise, hot pixels, invalid pixels and input preservation passed\n";
 }

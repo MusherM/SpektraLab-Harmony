@@ -64,8 +64,9 @@ export class AppUpdateService {
       if (next <= 0) return false;
       if (next !== seen) {
         settings.putSync(RELEASE_NOTES_SEEN_VERSION_CODE, next);
-        settings.flushSync();
       }
+      // A previous flush can fail after updating the in-memory value.
+      settings.flushSync();
       AppLog.record('release notes marked seen versionCode=' + next);
       return true;
     } catch (err) {

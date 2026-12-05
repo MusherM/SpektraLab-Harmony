@@ -8,7 +8,7 @@ struct RenderQuality {
     int mixture_scale = 1;       // 1 = exact full-res, 2 = Tier B half-res blur mixture
     bool iir_f32 = false;        // false = exact double-float IIR, true = float32 IIR (used with mixture_scale >= 2)
     uint32_t print_lut_size = 0; // 0 = exact spectral print+scan, 65 = dynamic GPU-baked 65^3 3D LUT
-    bool transient_oneshot = false; // true = background one-shot preview; drop session caches as soon as consumed
+    bool transient_oneshot = false; // true = one-shot render; drop session caches as soon as consumed
 };
 
 struct Rgba8Upload {

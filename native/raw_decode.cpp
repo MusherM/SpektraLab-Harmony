@@ -12,9 +12,12 @@
 #include <filesystem>
 #include <future>
 #include <limits>
+#if __has_include(<malloc.h>)
 #include <malloc.h>
+#endif
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <thread>
 #include <unistd.h>
@@ -196,7 +199,8 @@ private:
 // oriented float32 RGB, avoiding dcraw_make_mem_image's 100-150 MB allocation
 // and two sequential single-threaded passes. When max_long_edge > 0, downsamples
 // directly to preview dimensions without allocating a full-size float buffer first.
-bool convert_direct_parallel(LibRaw& raw, uint32_t max_long_edge, spk::io::DecodedRaw& out) {
+bool convert_direct_parallel(LibRaw& raw, uint32_t max_long_edge, spk::io::DecodedRaw& out,
+                             std::vector<uint16_t>* rgb16) {
     const auto& data = raw.imgdata;
     const auto& O = data.params;
     const auto& S = data.sizes;
@@ -259,6 +263,17 @@ bool convert_direct_parallel(LibRaw& raw, uint32_t max_long_edge, spk::io::Decod
 
     out.width = uint32_t(out_w);
     out.height = uint32_t(out_h);
+    if (rgb16) {
+        rgb16->resize(size_t(out_w) * out_h * 3u);
+#pragma omp parallel for schedule(static)
+        for (int row = 0; row < out_h; ++row) {
+            auto offset = soff0 + int64_t(row) * rstep_row;
+            auto* dst = rgb16->data() + size_t(row) * out_w * 3u;
+            for (int col = 0; col < out_w; ++col, offset += cstep, dst += 3)
+                std::copy_n(img[offset], 3, dst);
+        }
+        return true;
+    }
     out.rgb.resize(size_t(out_w) * size_t(out_h) * 3u);
     float* dst = out.rgb.data();
 
@@ -285,7 +300,8 @@ bool convert_direct_parallel(LibRaw& raw, uint32_t max_long_edge, spk::io::Decod
     return true;
 }
 
-void convert_fallback(LibRaw& raw, uint32_t max_long_edge, spk::io::DecodedRaw& result) {
+void convert_fallback(LibRaw& raw, uint32_t max_long_edge, spk::io::DecodedRaw& result,
+                      std::vector<uint16_t>* rgb16) {
     int status = LIBRAW_SUCCESS;
     std::unique_ptr<libraw_processed_image_t, decltype(&LibRaw::dcraw_clear_mem)> image(
         raw.dcraw_make_mem_image(&status), LibRaw::dcraw_clear_mem);
@@ -325,6 +341,10 @@ void convert_fallback(LibRaw& raw, uint32_t max_long_edge, spk::io::DecodedRaw& 
     result.width = raw_w;
     result.height = raw_h;
     const size_t samples = size_t(result.width) * result.height * 3u;
+    if (rgb16) {
+        rgb16->assign(values, values + samples);
+        return;
+    }
     result.rgb.resize(samples);
     float* dst = result.rgb.data();
 #pragma omp parallel for schedule(static)
@@ -387,15 +407,24 @@ spk::io::DecodedRaw decode_opened(std::unique_ptr<ObservingLibRaw> raw, uint64_t
         throw std::runtime_error("RAW source is truncated before image data");
 
     const char* decoder_fn = raw->unpack_function_name();
-    if (decoder_fn && std::strstr(decoder_fn, "nikon_he_load_raw") != nullptr) {
+    const bool nikon_he = decoder_fn && std::strstr(decoder_fn, "nikon_he_load_raw") != nullptr;
+
+    auto t_unpack = Clock::now();
+    int unpack_status = LIBRAW_SUCCESS;
+    try {
+        unpack_status = raw->unpack();
+    } catch (const std::bad_alloc&) {
+        // The HE/HE* decoder needs roughly 8 bytes of working memory per pixel.
+        throw std::runtime_error("RAW unpack: not enough memory to decode this photo");
+    }
+    if (unpack_status != LIBRAW_SUCCESS && nikon_he) {
         const auto& model = raw->imgdata.idata.model;
         throw std::runtime_error("RAW unpack (" +
             std::string(std::begin(model), std::find(std::begin(model), std::end(model), '\0')) +
-            "): Nikon HE/HE* compression is not supported by bundled LibRaw " + LibRaw::version());
+            "): Nikon HE/HE* RAW could not be decoded by bundled LibRaw " + LibRaw::version() +
+            " (" + libraw_strerror(unpack_status) + ")");
     }
-
-    auto t_unpack = Clock::now();
-    check(raw->unpack(), "unpack");
+    check(unpack_status, "unpack");
     const double unpack_ms = elapsed_ms(t_unpack);
     if (raw->error_count() != 0) throw std::runtime_error("RAW unpack: decoder reported corrupt data");
 
@@ -485,8 +514,8 @@ spk::io::DecodedRaw decode_opened(std::unique_ptr<ObservingLibRaw> raw, uint64_t
     result.metadata.camera_to_output = raw->matrix;
 
     auto t_conv = Clock::now();
-    if (!convert_direct_parallel(*raw, options.max_long_edge, result)) {
-        convert_fallback(*raw, options.max_long_edge, result);
+    if (!convert_direct_parallel(*raw, options.max_long_edge, result, options.rgb16)) {
+        convert_fallback(*raw, options.max_long_edge, result, options.rgb16);
     }
     raw.reset();
     trim_worker_heap();

@@ -11,12 +11,10 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from PIL import Image, ImageOps, ImageStat
-import rawpy
 
 SCRIPTS = Path(__file__).resolve().parent
 RULES = 'entry/src/main/ets/common/RawOrientationRules.ets'
 HOST = SCRIPTS / 'raw-orientation-host.mjs'
-LIBRAW_VERSION = (0, 22, 2)
 MIN_SCORE = 0.60
 MIN_MARGIN = 0.08
 
@@ -30,9 +28,11 @@ def run(*command, text=False):
     return subprocess.check_output(command, text=text, timeout=90)
 
 
-def require_libraw():
-    if rawpy.libraw_version != LIBRAW_VERSION:
-        raise ValueError(f'Expected LibRaw {LIBRAW_VERSION}, got {rawpy.libraw_version}')
+def require_libraw(decoder):
+    version = run(str(decoder), '--version', text=True).strip()
+    if version != '0.23.0-Snapshot202611':
+        raise ValueError(f'Expected the app LibRaw snapshot, got {version}')
+    return version
 
 
 def pixels(image):
@@ -63,11 +63,11 @@ def scores(actual, reference):
     return min(score, 1), margin
 
 
-def verify_case(case, working, reference, rules, output, node):
+def verify_case(case, working, reference, rules, output, node, decoder):
     # LibRaw handles camera metadata. Use a reduced-size image because the
     # remaining test concerns orientation rather than demosaicing fidelity.
-    with rawpy.imread(str(working)) as source:
-        raw = Image.fromarray(source.postprocess(half_size=True, use_camera_wb=True))
+    with Image.open(BytesIO(run(str(decoder), str(working)))) as preview:
+        raw = preview.convert('RGB')
     width, height = map(str, raw.size)
     command = (node, '--no-warnings', str(HOST), str(rules))
     embedded = run(*command, 'preview', width, height, str(working))
@@ -130,7 +130,7 @@ def source_file(case, directory):
     return path
 
 
-def public_case(case, fixtures, rules, output, node):
+def public_case(case, fixtures, rules, output, node, decoder):
     original = source_file(case, fixtures)
     data = original.read_bytes()
     working = original
@@ -148,20 +148,21 @@ def public_case(case, fixtures, rules, output, node):
         reference = reference.transpose({3: Image.Transpose.ROTATE_180,
                                          6: Image.Transpose.ROTATE_270}[orientation])
     reference.thumbnail((640, 640))
-    return verify_case(case, working, reference, rules, output, node)
+    return verify_case(case, working, reference, rules, output, node, decoder)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--fixtures', type=Path, required=True)
     parser.add_argument('--node', default='node')
+    parser.add_argument('--decoder', type=Path, required=True)
     args = parser.parse_args()
-    require_libraw()
+    require_libraw(args.decoder)
     args.fixtures.mkdir(parents=True, exist_ok=True)
     cases = json.loads((SCRIPTS / 'fixtures/raw-orientation.json').read_text())
     with tempfile.TemporaryDirectory(prefix='spek-raw-ci-') as directory:
         for case in cases:
-            public_case(case, args.fixtures, SCRIPTS.parent / RULES, Path(directory), args.node)
+            public_case(case, args.fixtures, SCRIPTS.parent / RULES, Path(directory), args.node, args.decoder)
 
 
 if __name__ == '__main__':

@@ -41,6 +41,7 @@ Commands:
   build                       Build debug signed HAP via DevEco's bundled hvigorw.
   run [--no-build]            Build (unless --no-build), install onto the running emulator,
                               launch EntryAbility, and verify the process is running.
+  test-editor <new-dir> [options]   Run picker/editor/settings regression on the installed candidate.
   screenshot [out.jpeg]       Capture emulator screen via snapshot_display to local file.
   push-photos [file ...]      Push sample photos into emulator Download dir (defaults to 4 built-in
                               home samples) for "导入 -> 从文件选择" testing.
@@ -420,6 +421,11 @@ case "$cmd" in
   status) cmd_status "$@" ;;
   build) cmd_build "$@" ;;
   run) cmd_run "$@" ;;
+  test-editor)
+    target="$(ensure_emu_connected)"
+    PATH="$(dirname "$HDC_BIN"):$PATH" uv run --no-project --with pillow python \
+      "$ROOT_DIR/scripts/test-emulator-editor.py" "$target" "$@"
+    ;;
   screenshot) cmd_screenshot "$@" ;;
   push-photos) cmd_push_photos "$@" ;;
   logs) cmd_logs "$@" ;;

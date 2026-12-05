@@ -11,6 +11,8 @@ export interface PendingTarget {
   source: string;
   name: string;
   uri: string;
+  recipe?: string;
+  staged?: string;
 }
 
 interface OpenTarget {
@@ -22,26 +24,46 @@ interface OpenTarget {
 export class BatchAlbumTargets {
   private readonly store: preferences.Preferences;
   private pending: PendingTarget[];
+  private readonly cacheDir: string;
+  private readonly used = new Set<string>();
   private readonly open = new Map<number, OpenTarget>();
 
   constructor(ctx: common.UIAbilityContext) {
+    this.cacheDir = ctx.cacheDir;
     this.store = preferences.getPreferencesSync(ctx, { name: 'batch-album-targets' });
     this.pending = Object.keys(this.store.getAllSync())
       .filter((key: string) => key.startsWith('target-'))
       .map((key: string) => JSON.parse(this.store.getSync(key, '') as string) as PendingTarget);
   }
 
+  // Only files created by the batch encoder may be retained or unlinked here.
+  private ownsStage(path: string): boolean {
+    return path.startsWith(this.cacheDir + '/') &&
+      /^batch-stage-[0-9a-fA-F-]{36}\.(jpg|png|heic)$/.test(path.substring(this.cacheDir.length + 1));
+  }
+
+  retainedStages(): string[] {
+    return this.pending.map((p: PendingTarget) => p.staged ?? '').filter((path: string) => this.ownsStage(path));
+  }
+
+  private releaseStage(target: PendingTarget): void {
+    if (target.staged && this.ownsStage(target.staged)) {
+      try { fs.unlinkSync(target.staged); } catch (_) {}
+    }
+  }
+
   private forget(target: PendingTarget): void {
     this.store.deleteSync(target.key);
     this.store.flushSync();
+    this.releaseStage(target);
     this.pending = this.pending.filter((p: PendingTarget) => p.key !== target.key);
   }
 
   async reserve(index: number, source: string, title: string, extension: string,
-    library: photoAccessHelper.PhotoAccessHelper): Promise<void> {
+    library: photoAccessHelper.PhotoAccessHelper, recipe: string = ''): Promise<void> {
     const name = title + '.' + extension;
     let pending = this.pending.find((p: PendingTarget) => p.source === source && p.name === name &&
-      !Array.from(this.open.values()).some((t: OpenTarget) => t.pending.uri === p.uri));
+      (!p.recipe || p.recipe === recipe) && !this.used.has(p.uri));
     let file: fs.File | undefined = undefined;
     if (pending) {
       try { file = await fs.open(pending.uri, fs.OpenMode.READ_WRITE); }
@@ -53,19 +75,33 @@ export class BatchAlbumTargets {
     }
     if (!pending) {
       const uri = await library.createAsset(photoAccessHelper.PhotoType.IMAGE, extension, { title: title });
-      pending = { key: 'target-' + util.generateRandomUUID(), source: source, name: name, uri: uri };
+      pending = { key: 'target-' + util.generateRandomUUID(), source: source, name: name, uri: uri, recipe: recipe };
       this.pending.push(pending);
       this.store.putSync(pending.key, JSON.stringify(pending));
       this.store.flushSync();
       file = await fs.open(uri, fs.OpenMode.READ_WRITE);
     }
     if (!file) throw new Error('未能打开相册目标');
+    this.used.add(pending.uri);
     this.open.set(index, { pending: pending, file: file });
+  }
+
+  has(index: number): boolean {
+    return this.open.has(index);
   }
 
   async write(index: number, temp: string): Promise<PendingTarget> {
     const target = this.open.get(index);
     if (!target) throw new Error('相册目标未就绪');
+    const previous = target.pending.staged;
+    if (previous && this.ownsStage(previous) && fs.accessSync(previous)) {
+      // Grain can change on a new render. Finish the originally authorized bytes.
+      temp = previous;
+    } else if (this.ownsStage(temp)) {
+      target.pending.staged = temp;
+      this.store.putSync(target.pending.key, JSON.stringify(target.pending));
+      this.store.flushSync();
+    }
     const fd = target.file.fd;
     const size = fs.statSync(fd).size;
     const expected = fs.statSync(temp).size;
@@ -90,8 +126,11 @@ export class BatchAlbumTargets {
   }
 
   finish(keys: string[]): void {
+    const finished = this.pending.filter((p: PendingTarget) => keys.includes(p.key));
     for (const key of keys) this.store.deleteSync(key);
     this.store.flushSync();
+    finished.forEach((p: PendingTarget) => this.releaseStage(p));
+    this.pending = this.pending.filter((p: PendingTarget) => !keys.includes(p.key));
   }
 
   private matchesPrefix(fd: number, temp: string, size: number): boolean {

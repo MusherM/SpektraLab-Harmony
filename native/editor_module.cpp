@@ -240,7 +240,7 @@ std::string buildDeltaJson(const std::unordered_map<std::string, std::string>& p
     return delta;
 }
 
-constexpr uint64_t kStripedExportPixelThreshold = 26000000ULL;
+constexpr uint64_t kStripedExportPixelThreshold = 4000000ULL;
 
 std::string applyStripedPolicy(const std::string& params, uint32_t w, uint32_t h) {
     if (uint64_t(w) * uint64_t(h) <= kStripedExportPixelThreshold) return params;
@@ -494,7 +494,9 @@ napi_value render(napi_env env, napi_callback_info info) {
             return out;
         }
 
-        // Full-resolution one-shot export: drop preview session first to free GPU memory.
+        // Full-resolution exports never reprint. Drop consumed planes without changing accuracy.
+        quality.transient_oneshot = true;
+        harmony_perf::ScopedRenderQuality exportQualityScope(quality);
         previewCache.reset();
         const std::string exportParams = applyStripedPolicy(params, w, h);
         Session session(nullptr, spk_session_release);
@@ -515,7 +517,7 @@ napi_value render(napi_env env, napi_callback_info info) {
             const spk_image input{reinterpret_cast<const float*>(pixels), w, h, 3};
             session.reset(spk_open(engine, &input, exportParams.c_str(), nullptr));
         }
-        return finishRender(env, engine, session.get(), w, h, operation, /*useReprint=*/false);
+        return finishRender(env, engine, session.get(), w, h, operation, /*useReprint=*/false, &session);
     } catch (const Cancelled& error) {
         napi_throw_error(env, nullptr, error.what());
         return nullptr;
@@ -547,7 +549,8 @@ std::vector<uint8_t> readFdToMemory(int source, size_t expectedSize, const std::
 
 std::shared_ptr<spk::io::DecodedRaw> readRaw(int fd, const std::string& /*cacheDir*/,
     const std::shared_ptr<Operation>& operation, bool halfSize, int userQual,
-    std::string* warning = nullptr, bool cacheResult = true, uint32_t maxLongEdge = 0) {
+    std::string* warning = nullptr, bool cacheResult = true, uint32_t maxLongEdge = 0,
+    std::vector<uint16_t>* packedExport = nullptr) {
     for (;;) {
         checkCancelled(operation);
         struct stat identity{};
@@ -567,13 +570,18 @@ std::shared_ptr<spk::io::DecodedRaw> readRaw(int fd, const std::string& /*cacheD
                 const bool fullSatisfiesHalf = (halfSize && !cachedRawHalfSize);
                 if (exactMatch || fullSatisfiesHalf) {
                     if (warning) *warning = rawWarning;
+                    if (packedExport) return std::move(cachedRaw);
                     return cachedRaw;
                 }
+            }
+            if (packedExport) {
+                cachedRaw.reset();
+                ++rawCacheEpoch;
             }
             if (maxLongEdge == 0 && inFlightRaw && sameSource(identity, inFlightRaw->identity) &&
                 inFlightRaw->halfSize == halfSize && inFlightRaw->userQual == userQual) {
                 waitFuture = inFlightRaw->future;
-            } else if (maxLongEdge == 0) {
+            } else if (maxLongEdge == 0 && !packedExport) {
                 startEpoch = rawCacheEpoch;
                 ownPromise = std::make_shared<std::promise<RawDecodeOutcome>>();
                 ownFlight = std::make_shared<InFlightRaw>();
@@ -604,6 +612,7 @@ std::shared_ptr<spk::io::DecodedRaw> readRaw(int fd, const std::string& /*cacheD
         try {
             std::string decodedWarning;
             harmony_raw::DecodeOptions options;
+            options.rgb16 = packedExport;
             options.user_qual = userQual;
             options.half_size = halfSize;
             options.max_long_edge = maxLongEdge;
@@ -726,13 +735,15 @@ napi_value renderRaw(napi_env env, napi_callback_info info) {
         const auto cacheDir = readText(env, args[3]);
         const int rawQual = fastMode ? 2 : 3;
         // Decode or join any in-flight background pre-decode outside resourcesMutex.
-        auto raw = readRaw(fd, cacheDir, operation, /*halfSize=*/false, rawQual);
+        std::vector<uint16_t> rgb16;
+        auto raw = readRaw(fd, cacheDir, operation, /*halfSize=*/false, rawQual, nullptr, false, 0, &rgb16);
         checkCancelled(operation);
 
         std::lock_guard<std::mutex> lock(resourcesMutex);
         try {
-            harmony_perf::ScopedRenderQuality qualityScope(
-                fastMode ? harmony_perf::fast_quality() : harmony_perf::exact_quality());
+            auto quality = fastMode ? harmony_perf::fast_quality() : harmony_perf::exact_quality();
+            quality.transient_oneshot = true;
+            harmony_perf::ScopedRenderQuality qualityScope(quality);
             auto engine = acquireEngine(path);
             previewCache.reset();
             Session session(nullptr, spk_session_release);
@@ -740,12 +751,15 @@ napi_value renderRaw(napi_env env, napi_callback_info info) {
             const uint32_t height = raw->height;
             const std::string exportParams = applyStripedPolicy(params, width, height);
             {
-                const spk_image input{raw->rgb.data(), width, height, 3};
+                harmony_perf::ScopedRgb16UUpload upload(rgb16.data(), rgb16.size());
+                const float* source = rgb16.empty() ? raw->rgb.data() : reinterpret_cast<const float*>(rgb16.data());
+                const spk_image input{source, width, height, 3};
                 session.reset(spk_open(engine, &input, exportParams.c_str(), nullptr));
             }
             raw.reset();
+            std::vector<uint16_t>().swap(rgb16);
             napi_value result{}, w{}, h{};
-            auto pixels = finishRender(env, engine, session.get(), width, height, operation, /*useReprint=*/false);
+            auto pixels = finishRender(env, engine, session.get(), width, height, operation, /*useReprint=*/false, &session);
             if (napi_create_object(env, &result) != napi_ok ||
                 napi_create_uint32(env, width, &w) != napi_ok || napi_create_uint32(env, height, &h) != napi_ok ||
                 napi_set_named_property(env, result, "pixels", pixels) != napi_ok ||

@@ -1,0 +1,26 @@
+--- a/entry/src/main/ets/pages/Index.ets
++++ b/entry/src/main/ets/pages/Index.ets
+@@ -5248,6 +5248,10 @@
+             } finally { await encoded.release(); }
+           } finally { fs.closeSync(file); }
+ 
++          if (previouslySaved === 0 && step === 9) {
++            AppLog.record('timing test: delay preparation before grant');
++            await new Promise<void>((resolve) => setTimeout(resolve, 68000));
++          }
+           staged.set(idx, temp);
+           temp = '';
+         } catch (err) {
+@@ -5280,6 +5284,12 @@
+         this.exportCurrentStep = this.exportSavedCount + 1;
+         this.exportCurrentStage = '写入相册';
+         try {
++          if (previouslySaved === 0 && this.exportSavedCount === 9) {
++            for (let n = 0; n < 12 && !this.batchExportCancelled; n++) {
++              await new Promise<void>((resolve) => setTimeout(resolve, 1000));
++            }
++          }
++          if (this.batchExportCancelled) break;
+           await this.reserveBatchTarget(targets, idx, item, extension, library);
+           // A successful reservation must be filled even when Stop arrives during createAsset.
+           // If authorization was cancelled before reservation there is no destination.

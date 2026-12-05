@@ -40,17 +40,8 @@ jobs:
             .build/engine/engine/resources/profiles/*.json \
             .build/engine/engine/resources_product/profiles/*.json \
             > entry/src/main/resources/rawfile/stocks.json
-      - name: Run editor regression tests
-        shell: bash
-        run: |
-          for test_file in scripts/test-*.mjs; do
-            node "$test_file"
-          done
-      - name: Test native RAW display
-        shell: bash
-        run: |
-          c++ -std=c++20 -O2 -Wall -Wextra scripts/test-raw-display.cpp -o "$RUNNER_TEMP/test-raw-display"
-          "$RUNNER_TEMP/test-raw-display"
+      - name: Test editor, RAW display and render quality isolation
+        run: bash scripts/test-host.sh
 
   raw:
     name: RAW orientation and decode worker
@@ -72,30 +63,31 @@ jobs:
           ref: ${{ env.ENGINE_REVISION }}
           path: .build/engine
           sparse-checkout: |
-            engine/setup-libraw.sh
-            engine/cmake/LibRaw.cmake
             engine/src/io
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Check public RAW orientations
+      - name: Compile the native RAW tests
         shell: bash
         run: |
           python -m pip install uv==0.13.9
-          uv run --no-project --python 3.11 --with pillow==12.3.0 --with rawpy==0.28.0 \
-            python scripts/raw_orientation.py --fixtures .build/ci-raw
-      - name: Compile and test the native RAW worker
-        shell: bash
-        env:
-          SPEKTRALAB_RAW_THREADS: '2'
-        run: |
           if ! pkg-config --exists libjpeg; then
             sudo apt-get update
             sudo apt-get install -y libjpeg-dev
           fi
-          libraw_source=$(bash .build/engine/engine/setup-libraw.sh .build/deps | tail -n 1)
+          libraw_source=$(bash scripts/setup-libraw.sh .build/deps | tail -n 1)
           cmake -S scripts/native-tests -B .build/raw-worker -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DSPEKTRALAB_SOURCE_DIR="$PWD/.build/engine" \
             -DSPEKTRALAB_LIBRAW_SOURCE="$libraw_source"
           cmake --build .build/raw-worker --parallel 2
+      - name: Check public RAW orientations
+        shell: bash
+        run: |
+          uv run --no-project --python 3.11 --with pillow==12.3.0 \
+            python scripts/raw_orientation.py --fixtures .build/ci-raw --decoder .build/raw-worker/raw_orientation_preview
+      - name: Check RAW worker concurrency
+        shell: bash
+        env:
+          SPEKTRALAB_RAW_THREADS: '2'
+        run: |
           .build/raw-worker/test_raw_worker .build/ci-raw/02_Nikon_D750.NEF

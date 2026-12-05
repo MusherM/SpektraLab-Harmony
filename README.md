@@ -37,6 +37,7 @@ If your native SDK is outside DevEco Studio’s default macOS location, set `OHO
 
 ## Project links
 
+- [Regression tests and device acceptance](dev/testing/README.md)
 - [HarmonyOS interface and editing workflow](entry/src/main/ets)
 - [Native renderer and RAW decoder](native)
 - [Version 1.2.0 release notes](dev/releases/1.2.0_en.md)

@@ -4,6 +4,12 @@ set(SPEKTRALAB_SOURCE_DIR "" CACHE PATH "SpektraLab 445e314 source")
 if(NOT EXISTS "${SPEKTRALAB_SOURCE_DIR}/engine/include/spektrafilm/spk_engine.h")
     message(FATAL_ERROR "Provide SPEKTRALAB_SOURCE_DIR")
 endif()
+# The engine's own RAW targets pin LibRaw 0.22.2, which rejects Nikon HE/HE*
+# NEF. The app builds LibRaw and the engine's image-io sources itself instead
+# (app-libraw.cmake), so the engine must not create spk_libraw/spk_image_io.
+if(SPEKTRALAB_BUILD_NATIVE_RAW)
+    message(FATAL_ERROR "Configure with -DSPEKTRALAB_BUILD_NATIVE_RAW=OFF: the app builds its own LibRaw and image-io targets")
+endif()
 set(BUILD_TESTING OFF)
 set(SPEKTRALAB_REQUIRE_VULKAN ON CACHE BOOL "")
 add_subdirectory("${SPEKTRALAB_SOURCE_DIR}/engine" engine)
@@ -24,6 +30,14 @@ ExternalProject_Add(harmony_jpeg_build
 add_library(harmony_jpeg STATIC IMPORTED)
 set_target_properties(harmony_jpeg PROPERTIES IMPORTED_LOCATION "${CMAKE_CURRENT_BINARY_DIR}/jpeg/libjpeg.a")
 add_dependencies(harmony_jpeg harmony_jpeg_build)
+include(app-libraw.cmake)
+add_library(spk_image_io STATIC
+    "${SPEKTRALAB_SOURCE_DIR}/engine/src/io/raw_decoder.cpp"
+    "${SPEKTRALAB_SOURCE_DIR}/engine/src/io/raw_headroom.cpp"
+    "${SPEKTRALAB_SOURCE_DIR}/engine/src/io/image_writer.cpp")
+target_compile_features(spk_image_io PUBLIC cxx_std_20)
+target_include_directories(spk_image_io PUBLIC "${SPEKTRALAB_SOURCE_DIR}/engine/src")
+target_link_libraries(spk_image_io PRIVATE spk_libraw)
 target_compile_definitions(spk_libraw PUBLIC USE_JPEG USE_X3FTOOLS)
 target_include_directories(spk_libraw PRIVATE "${SPEKTRALAB_JPEG_SOURCE}/src" "${CMAKE_CURRENT_BINARY_DIR}/jpeg")
 target_link_libraries(spk_libraw PUBLIC harmony_jpeg)

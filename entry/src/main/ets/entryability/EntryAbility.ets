@@ -1,8 +1,10 @@
+import { BatchAlbumTargets } from '../common/BatchAlbumTargets';
 import { AppLog } from '../common/AppLog';
 import { REFRESH_DARKROOM_WINDOW_METRICS } from '../common/CreditsRules';
 import { normalizeExportQuality } from '../common/ExportQuality';
 import { UIAbility, Want } from '@kit.AbilityKit';
 import BuildProfile from 'BuildProfile';
+import { fileIo as fs } from '@kit.CoreFileKit';
 import { preferences } from '@kit.ArkData';
 import { window } from '@kit.ArkUI';
 
@@ -14,6 +16,15 @@ export default class EntryAbility extends UIAbility {
   onBackground(): void { AppStorage.setOrCreate('appInForeground', false); }
 
   onCreate(want: Want): void {
+    // A killed batch can leave encoded files in our private cache.
+    try {
+      const retained = new BatchAlbumTargets(this.context).retainedStages();
+      for (const name of fs.listFileSync(this.context.cacheDir)) {
+        if (!retained.includes(this.context.cacheDir + '/' + name) && /^batch-stage-[0-9a-fA-F-]{36}\.(jpg|png|heic)$/.test(name)) {
+          fs.unlinkSync(this.context.cacheDir + '/' + name);
+        }
+      }
+    } catch (_) {}
     if (BuildProfile.DEBUG) {
       AppStorage.setOrCreate('updatePreviewAvailable', want.parameters?.['updatePreview'] === 'available');
       AppStorage.setOrCreate('releaseNotesPreviewReset', want.parameters?.['releaseNotesPreview'] === 'reset');

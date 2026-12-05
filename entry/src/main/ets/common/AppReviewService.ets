@@ -3,16 +3,31 @@ import { preferences } from '@kit.ArkData';
 import { commentManager } from '@kit.AppGalleryKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { AppLog } from './AppLog';
-import { canRequestReview, isAlreadyReviewed, recordReviewExport, ReviewProgress } from './ReviewRules';
+import { canRequestReview, isAlreadyReviewed, recordReviewExport } from './ReviewRules';
+import type { ReviewProgress } from './ReviewRules';
 
 const REVIEW_PROGRESS: string = 'ratingProgress';
 
 export class AppReviewService {
   private static load(settings: preferences.Preferences): ReviewProgress {
     const data = settings.getSync(REVIEW_PROGRESS, '') as string;
-    if (data) return JSON.parse(data) as ReviewProgress;
-    return {exportCount: 0, firstExportDay: 0, multipleExportDays: false, lastAttemptAt: 0, lastAttemptVersion: 0,
-      alreadyReviewed: false};
+    let saved: ReviewProgress | null = null;
+    if (data) {
+      try { saved = JSON.parse(data) as ReviewProgress; }
+      catch (_) { AppLog.record('review progress could not be read'); }
+    }
+    return {
+      exportCount: AppReviewService.counter(saved?.exportCount),
+      firstExportDay: AppReviewService.counter(saved?.firstExportDay),
+      multipleExportDays: saved?.multipleExportDays === true,
+      lastAttemptAt: AppReviewService.counter(saved?.lastAttemptAt),
+      lastAttemptVersion: AppReviewService.counter(saved?.lastAttemptVersion),
+      alreadyReviewed: saved?.alreadyReviewed === true
+    };
+  }
+
+  private static counter(value?: number): number {
+    return value !== undefined && Number.isSafeInteger(value) && value > 0 ? value : 0;
   }
 
   private static persist(settings: preferences.Preferences, progress: ReviewProgress): void {

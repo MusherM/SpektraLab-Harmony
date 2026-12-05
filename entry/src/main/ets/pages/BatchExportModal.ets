@@ -55,11 +55,11 @@ export struct BatchExportModal {
     Stack({ alignContent: Alignment.Center }) {
       Column() {}.width('100%').height('100%').backgroundColor('#73000000')
         .onClick(() => {
-          if (this.modalState === 'confirm' || this.modalState === 'done') this.onClose();
+          if (this.modalState === 'ready' || this.modalState === 'confirm' || this.modalState === 'done') this.onClose();
         })
 
       Column({ space: 12 }) {
-        if (this.modalState === 'confirm') {
+        if (this.modalState === 'ready' || this.modalState === 'confirm') {
           Row() {
             Text('导出本组照片').fontSize(18).fontWeight(FontWeight.Bold).fontColor('#F2ECE5').layoutWeight(1)
             Text(this.exportableCount + ' 张可保存').fontSize(13).fontWeight(FontWeight.Medium).fontColor('#EFBD70')
@@ -148,7 +148,7 @@ export struct BatchExportModal {
           }.width('100%')
         } else if (this.modalState === 'waitingGrant') {
           Text('继续写入相册').fontSize(17).fontWeight(FontWeight.Bold).fontColor('#FFDA9E').width('100%')
-          Text('请再点一次保存，继续准备本批照片的相册文件。')
+          Text('请再点一次保存，继续写入相册。')
             .fontSize(13).lineHeight(20).fontColor('#F2D6A7').width('100%').padding(12)
             .backgroundColor('#20EFBD70').borderRadius(EDITOR_CORNER_RADIUS)
             .border({ width: 0.5, color: '#59EFBD70', radius: EDITOR_CORNER_RADIUS })
@@ -190,14 +190,9 @@ export struct BatchExportModal {
               .fontSize(15).fontWeight(FontWeight.Medium)
               .onClick(() => this.onClose())
             if (this.failedCount > 0 || (this.cancelledRemaining && this.savedCount < this.totalSteps)) {
-              Column() {
-                SaveButton({ icon: SaveIconStyle.LINES, text: SaveDescription.SAVE, buttonType: ButtonType.Normal })
-                  .width('100%').height(44).borderRadius(EDITOR_CORNER_RADIUS).backgroundColor('#EFBD70')
-                  .iconSize(17).iconColor('#32271D').fontSize(15).fontColor('#32271D').textIconSpace(6)
-                  .onClick((_event: ClickEvent, result: SaveButtonOnClickResult) => {
-                    if (result === SaveButtonOnClickResult.SUCCESS) this.onRetryFailed();
-                  })
-              }.layoutWeight(1.3)
+              Button('继续导出', { type: ButtonType.Normal })
+                .layoutWeight(1.3).height(44).borderRadius(EDITOR_CORNER_RADIUS)
+                .backgroundColor('#EFBD70').fontColor('#32271D').onClick(() => this.onRetryFailed())
             }
           }.width('100%').margin({ top: 4 })
         }

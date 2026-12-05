@@ -32,6 +32,9 @@ local.properties
 /dev/*
 !/dev/releases/
 !/dev/readme/
+!/dev/testing/
+/dev/testing/*
+!/dev/testing/README.md
 
 # Signing keys, certificates and provisioning profiles
 *.p12

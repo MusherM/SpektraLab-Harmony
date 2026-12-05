@@ -27,6 +27,8 @@ const fs = {
   OpenMode: { READ_ONLY: 'r', READ_WRITE: 'r+' },
   openSync: (path, flags) => ({ fd: nodeFs.openSync(path, flags) }),
   open: (path, flags) => fs.openSync(path, flags),
+  accessSync: nodeFs.existsSync,
+  unlinkSync: nodeFs.unlinkSync,
   closeSync: file => nodeFs.closeSync(file.fd),
   statSync: path => typeof path === 'number' ? nodeFs.fstatSync(path) : nodeFs.statSync(path),
   fsyncSync: nodeFs.fsyncSync,
@@ -69,6 +71,48 @@ try {
   await next.reserve(0, 'source-0', 'photo', 'jpg', library);
   next.closeAll();
   assert.equal(created, 4);
+  // A same-size external edit must survive recovery; retry creates a separate asset.
+  const foreign = Buffer.from(bytes);
+  foreign[66000] ^= 255;
+  nodeFs.writeFileSync(join(root, 'asset-4'), foreign);
+  const conflict = new Album({});
+  await conflict.reserve(0, 'source-0', 'photo', 'jpg', library);
+  await assert.rejects(conflict.write(0, file), /已有其他内容/);
+  conflict.closeAll();
+  assert.deepEqual(nodeFs.readFileSync(join(root, 'asset-4')), foreign);
+
+  // A failed copy must leave an empty, reusable target even after some bytes reached it.
+  const retry = new Album({});
+  await retry.reserve(0, 'source-0', 'photo', 'jpg', library);
+  const copy = fs.copyFile;
+  fs.copyFile = async (_, fd) => {
+    nodeFs.writeSync(fd, bytes.subarray(0, 80000));
+    throw new Error('storage full');
+  };
+  await assert.rejects(retry.write(0, file), /storage full/);
+  assert.equal(nodeFs.statSync(join(root, 'asset-5')).size, 0);
+  retry.closeAll();
+  fs.copyFile = copy;
+  const restarted = new Album({});
+  await restarted.reserve(0, 'source-0', 'photo', 'jpg', library);
+  restarted.finish([(await restarted.write(0, file)).key]);
+  assert.equal(created, 5);
+  assert.deepEqual(nodeFs.readFileSync(join(root, 'asset-5')), bytes);
+  assert.equal(journal.size, 0);
+  // A stochastic re-render can differ from the first print. Resume the staged bytes.
+  const original = join(root, 'batch-stage-00000000-0000-0000-0000-000000000001.jpg');
+  nodeFs.copyFileSync(file, original);
+  const previous = new Album({cacheDir:root});
+  await previous.reserve(0, 'grain', 'grain', 'jpg', library, 'settings');
+  await previous.write(0, original);
+  assert.deepEqual(previous.retainedStages(), [original]);
+  nodeFs.writeFileSync(file, foreign);
+  const resume = new Album({cacheDir:root});
+  await resume.reserve(0, 'grain', 'grain', 'jpg', library, 'settings');
+  resume.finish([(await resume.write(0, file)).key]);
+  assert.equal(created, 6);
+  assert.deepEqual(nodeFs.readFileSync(join(root,'asset-6')), bytes);
+  assert.equal(nodeFs.existsSync(original), false);
   console.log('PASS: batch album recovery reuses complete, partial and empty destinations');
 } finally {
   nodeFs.rmSync(root, { recursive: true, force: true });

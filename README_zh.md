@@ -37,6 +37,7 @@ bash scripts/stage-app.sh
 
 ## 项目导航
 
+- [回归测试与设备验收](dev/testing/README.md)
 - [鸿蒙界面与编辑流程](entry/src/main/ets)
 - [原生渲染与 RAW 解码](native)
 - [1.2.0 版本更新说明](dev/releases/1.2.0.md)

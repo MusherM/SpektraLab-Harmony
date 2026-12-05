@@ -22,6 +22,7 @@ import { exportMime, exportExtension } from '../common/ExportFormat';
 import { ExportQuality, isFastExport, normalizeExportQuality } from '../common/ExportQuality';
 import { straightPhotoPixels } from '../common/PhotoPixels';
 import { rawPreviewRotation, orientedPixelMap } from '../common/RawOrientation';
+import { rawDecodeHint, keepsRawReason } from '../common/RawDecodeRules';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { image } from '@kit.ImageKit';
@@ -696,12 +697,12 @@ struct Index {
     if (o === 6 || o === 7) await map.rotate(90);
   }
 
-  private async readPhotoPixelMapOnly(fd: number, cancelled: () => boolean): Promise<DecodedPixelMapFrame> {
+  private async readPhotoPixelMapOnly(fd: number, cancelled: () => boolean, preview: boolean = true): Promise<DecodedPixelMapFrame> {
     const source = image.createImageSource(fd);
     try {
       const info = await source.getImageInfo();
       if (cancelled()) throw new Error('Photo decode cancelled');
-      const scale = Math.min(1, 1600 / Math.max(info.size.width, info.size.height));
+      const scale = preview ? Math.min(1, 1600 / Math.max(info.size.width, info.size.height)) : 1;
       const size: image.Size = { width: Math.max(1, Math.round(info.size.width * scale)),
         height: Math.max(1, Math.round(info.size.height * scale)) };
       const map = await source.createPixelMap({ desiredSize: size, editable: true,
@@ -813,6 +814,8 @@ struct Index {
   @State private syncTargetDescription: string = '';
   @State private exportModalOpen: boolean = false;
   @State private exportModalState: string = 'confirm';
+  private restageQuality: boolean = false;
+  private closeAfterStaging: boolean = false;
   private readonly completedAlbumKeys: Map<number, string> = new Map<number, string>();
   @State private exportSummary: BatchExportSummary = {
     targetIndices: [], exportableIndices: [], skippedRawIndices: [], skippedUneditedIndices: [], skippedFailedIndices: []
@@ -3338,7 +3341,7 @@ struct Index {
   private async switchToPhoto(index: number): Promise<void> {
     if (index === this.activeIndex && this.hasStagePhoto() && this.stagePhotoId === this.batchItems[index]?.id) return;
     if (index < 0 || index >= this.batchItems.length) return;
-    if (this.exportAttempt || this.exportModalState === 'running' || this.exportModalState === 'waitingGrant') return;
+    if (this.exportAttempt || this.exportModalState === 'running' || this.exportModalState === 'ready' || this.exportModalState === 'waitingGrant') return;
     await this.loadActiveBatchItem(index);
   }
 
@@ -3869,7 +3872,8 @@ struct Index {
             AppLog.record('RAW decoded bytes=' + fs.statSync(file.fd).size + ' ' + (frame.rawInfo ?? ''));
           } catch (err) {
             if (!this.currentImport(revision)) return;
-            if (knownRaw) throw new Error((err as BusinessError).message ?? String(err));
+            const rawReason = (err as BusinessError).message ?? String(err);
+            if (keepsRawReason(knownRaw, rawReason)) throw new Error(rawReason);
             frame = await this.readPhoto(file.fd, true, () => !this.currentImport(revision));
           }
         }
@@ -3951,7 +3955,9 @@ struct Index {
       if (!this.currentImport(revision)) return;
       item.failedLoad = true;
       this.bumpBatch();
-      this.message = this.isBatch() ? '无法处理这张照片，请切换其他照片或移出本组' : '无法处理这张照片，请选择其他照片';
+      const reason = (err as BusinessError).message ?? String(err);
+      this.message = rawDecodeHint(reason) ||
+        (this.isBatch() ? '无法处理这张照片，请切换其他照片或移出本组' : '无法处理这张照片，请选择其他照片');
       AppLog.failure('import', err as BusinessError); console.error('SpektraLab import: ' + String(err));
     } finally {
       nativeEngine.endOperation(operation);
@@ -4801,11 +4807,10 @@ struct Index {
   onBackPress(): boolean {
     this.cancelReviewPrompt();
     if (this.exportModalOpen) {
-      if (this.exportModalState === 'running' || this.exportModalState === 'waitingGrant') {
+      if (this.exportModalState === 'running' || this.exportModalState === 'ready' || this.exportModalState === 'waitingGrant') {
         this.cancelBatchExport();
       } else {
-        this.exportModalOpen = false;
-        if (this.editorActive && this.isBatch()) this.scheduleBatchPreload(260);
+        this.closeBatchExportModal();
       }
       return true;
     }
@@ -4983,6 +4988,10 @@ struct Index {
     const normalized = normalizeExportQuality(quality);
     if (this.exportQuality === normalized) return;
     this.exportQuality = normalized;
+    if (this.exportModalState === 'ready') {
+      this.restageQuality = true;
+      this.cancelBatchExport();
+    }
     try {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const settings = this.materialSettings ?? preferences.getPreferencesSync(ctx, {name: 'settings'});
@@ -4995,7 +5004,7 @@ struct Index {
   }
 
   private openExportConfirm(indices: number[]): void {
-    if (!this.isBatch() || this.exportModalState === 'running' || this.exportModalState === 'waitingGrant') return;
+    if (!this.isBatch() || this.exportModalState === 'running' || this.exportModalState === 'ready' || this.exportModalState === 'waitingGrant') return;
     if (this.busy && !this.importing) return;
     this.stopImport();
     this.stopPreview(true);
@@ -5009,6 +5018,25 @@ struct Index {
     this.exportModalState = 'confirm';
     this.exportModalError = '';
     this.exportModalOpen = true;
+    if (summary.exportableIndices.length > 0) void this.runBatchExport();
+  }
+
+  private closeBatchExportModal(): void {
+    if (this.exportModalState === 'ready') {
+      this.closeAfterStaging = true;
+      this.cancelBatchExport();
+      return;
+    }
+    if (this.exportModalState !== 'confirm' && this.exportModalState !== 'done') return;
+    if (this.completedAlbumKeys.size > 0) {
+      try {
+        const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        new BatchAlbumTargets(ctx).finish(Array.from(this.completedAlbumKeys.values()));
+        this.completedAlbumKeys.clear();
+      } catch (err) { AppLog.failure('batch album dismiss', err as BusinessError); }
+    }
+    this.exportModalOpen = false;
+    if (this.editorActive && this.isBatch()) this.scheduleBatchPreload(260);
   }
 
   private cancelBatchExport(): void {
@@ -5029,9 +5057,19 @@ struct Index {
   private async reserveBatchTarget(targets: BatchAlbumTargets, index: number, item: BatchPhotoState,
     extension: string, library: photoAccessHelper.PhotoAccessHelper): Promise<void> {
     const title = exportTitle(item.name, item.film, item.paper);
+    const border = this.borders.find((b: FrameBorder) => b.id === item.borderId) ?? NO_FRAME;
+    const framing = item.borderFramings.get(this.framingKey(border, item.geometry.angle));
+    const identity = fs.openSync(item.uri, fs.OpenMode.READ_ONLY);
+    let sourceVersion: string;
+    try {
+      const info = fs.statSync(identity.fd);
+      sourceVersion = info.size + '/' + info.mtime;
+    } finally { fs.closeSync(identity); }
+    const recipe = JSON.stringify([sourceVersion, this.exportQuality, item.film, item.paper, item.values,
+      item.tone, item.geometry, item.borderId, framing]);
     while (!this.batchExportCancelled && this.editorActive) {
       try {
-        await targets.reserve(index, item.uri, title, extension, library);
+        await targets.reserve(index, item.uri, title, extension, library, recipe);
         return;
       } catch (err) {
         const error = err as BusinessError;
@@ -5086,6 +5124,14 @@ struct Index {
         ) as image.PixelMap;
       }
 
+      if (/\.jpe?g$/i.test(item.name) && !hasBatchMaterials(item) && !hasBatchTone(item) &&
+        item.pendingCropRatio.length === 0 && !hasCrop(item.geometry) && item.geometry.angle === 0) {
+        const frame = await this.readPhotoPixelMapOnly(source.fd, () => attempt.cancelled, false);
+        item.widthPx = frame.width;
+        item.heightPx = frame.height;
+        item.rawRotation = 0;
+        return frame.pixelMap;
+      }
       const frame = await this.readPhoto(source.fd, false, () => attempt.cancelled);
       if (attempt.cancelled) return undefined;
       item.widthPx = frame.width;
@@ -5170,21 +5216,9 @@ struct Index {
       AppLog.failure('batch album journal', err as BusinessError);
       return;
     }
+    const staged = new Map<number, string>();
     try {
-      this.exportCurrentStage = '准备相册文件';
       const library = photoAccessHelper.getPhotoAccessHelper(ctx);
-      for (const idx of indices) {
-        if (this.batchExportCancelled || !this.editorActive) break;
-        const item = this.batchItems[idx];
-        if (!item || !canExportBatchItem(item)) continue;
-        try {
-          await this.reserveBatchTarget(targets, idx, item, extension, library);
-        } catch (err) {
-          this.exportFailedIndices.push(idx);
-          this.exportFailedCount = this.exportFailedIndices.length;
-          AppLog.failure('batch album reserve ' + item.name, err as BusinessError);
-        }
-      }
       for (let step = 0; step < indices.length; step++) {
         if (this.batchExportCancelled || !this.editorActive) break;
         const idx = indices[step];
@@ -5231,10 +5265,10 @@ struct Index {
             }
           }
 
-          this.exportCurrentStage = '写入相册';
+          this.exportCurrentStage = '编码照片';
           const output = framed ?? print;
           const expected = output.getImageInfoSync().size;
-          temp = ctx.cacheDir + '/print-' + util.generateRandomUUID() + '.' + extension;
+          temp = ctx.cacheDir + '/batch-stage-' + util.generateRandomUUID() + '.' + extension;
           const file = fs.openSync(temp, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE);
           try {
             const packer = image.createImagePacker();
@@ -5253,7 +5287,42 @@ struct Index {
             } finally { await encoded.release(); }
           } finally { fs.closeSync(file); }
 
-          if (this.batchExportCancelled || !this.editorActive || !(await attempt.beginCommit())) break;
+          staged.set(idx, temp);
+          temp = '';
+        } catch (err) {
+          if (attempt.cancelled || this.batchExportCancelled) break;
+          this.exportFailedIndices.push(idx);
+          this.exportFailedCount = this.exportFailedIndices.length;
+          AppLog.failure('batch export item ' + item.name, err as BusinessError);
+        } finally {
+          nativeEngine.endOperation(attempt.nativeOperation);
+          if (this.batchExportAttempt === attempt) this.batchExportAttempt = undefined;
+          if (temp) {
+            try { fs.unlinkSync(temp); } catch (_) {}
+          }
+          await framed?.release();
+          await print?.release();
+          await overlay?.release();
+        }
+      }
+      if (staged.size > 0 && !this.batchExportCancelled && this.editorActive) {
+        this.exportModalState = 'ready';
+        await new Promise<void>((resolve) => { this.resumeSaveGrant = resolve; });
+      }
+      for (const idx of indices) {
+        const temp = staged.get(idx);
+        if (!temp) continue;
+        if (this.batchExportCancelled || !this.editorActive) break;
+        const item = this.batchItems[idx];
+        this.exportCurrentName = item.name;
+        this.exportCurrentId = item.id;
+        this.exportCurrentStep = this.exportSavedCount + 1;
+        this.exportCurrentStage = '写入相册';
+        try {
+          await this.reserveBatchTarget(targets, idx, item, extension, library);
+          // A successful reservation must be filled even when Stop arrives during createAsset.
+          // If authorization was cancelled before reservation there is no destination.
+          if (!targets.has(idx)) break;
           const started = Date.now();
           const saved = await targets.write(idx, temp);
           AppLog.record('batch export write ms=' + (Date.now() - started));
@@ -5267,19 +5336,8 @@ struct Index {
           AppReviewService.recordExport(ctx);
           AppLog.record('batch export item ok idx=' + idx + ' file=' + saved.name);
         } catch (err) {
-          if (attempt.cancelled || this.batchExportCancelled) break;
           this.exportFailedIndices.push(idx);
-          this.exportFailedCount = this.exportFailedIndices.length;
-          AppLog.failure('batch export item ' + item.name, err as BusinessError);
-        } finally {
-          nativeEngine.endOperation(attempt.nativeOperation);
-          if (this.batchExportAttempt === attempt) this.batchExportAttempt = undefined;
-          if (temp) {
-            try { fs.unlinkSync(temp); } catch (_) {}
-          }
-          framed?.release();
-          print?.release();
-          overlay?.release();
+          AppLog.failure('batch album write ' + item.name, err as BusinessError);
         }
       }
     } catch (err) {
@@ -5287,6 +5345,11 @@ struct Index {
       AppLog.failure('batch album export', err as BusinessError);
     } finally {
       targets.closeAll();
+      const retained = targets.retainedStages();
+      staged.forEach((path: string) => {
+        if (retained.includes(path)) return;
+        try { fs.unlinkSync(path); } catch (_) {}
+      });
     }
 
     if (this.completedAlbumKeys.size === this.exportTotalSteps) {
@@ -5301,6 +5364,15 @@ struct Index {
     this.busy = false;
     this.exportCurrentStage = '';
     this.exportModalState = 'done';
+    if (this.closeAfterStaging) {
+      this.closeAfterStaging = false;
+      this.closeBatchExportModal();
+    }
+    if (this.restageQuality) {
+      this.restageQuality = false;
+      if (this.editorActive && this.exportModalOpen) void this.runBatchExport();
+      return;
+    }
     if (this.exportSavedCount > 0 && !this.exportCancelledRemaining && this.exportFailedCount === 0) {
       this.message = '已保存 ' + this.exportSavedCount + ' 张照片到相册';
     }
@@ -6370,7 +6442,8 @@ struct Index {
           exportFormat: this.exportFormat,
           exportQuality: this.exportQuality,
           targetCount: this.exportSummary.targetIndices.length,
-          exportableCount: this.exportSummary.exportableIndices.length,
+          exportableCount: this.exportModalState === 'ready' ?
+            this.exportTotalSteps - this.exportSavedCount - this.exportFailedCount : this.exportSummary.exportableIndices.length,
           skippedRawCount: this.exportSummary.skippedRawIndices.length,
           skippedUneditedCount: this.exportSummary.skippedUneditedIndices.length,
           skippedFailedCount: this.exportSummary.skippedFailedIndices.length,
@@ -6387,16 +6460,14 @@ struct Index {
           errorMessage: this.exportModalError,
           getCurrentThumb: () => this.getItemThumb(this.exportCurrentId),
           onSelectQuality: (q: ExportQuality) => { void this.selectExportQualityInline(q); },
-          onStartExport: () => { void this.runBatchExport(); },
+          onStartExport: () => {
+            if (this.exportModalState === 'ready') this.resumeBatchGrant();
+            else void this.runBatchExport();
+          },
           onResumeGrant: () => { this.resumeBatchGrant(); },
           onRetryFailed: () => { void this.runBatchExport(); },
           onCancelExport: () => { this.cancelBatchExport(); },
-          onClose: () => {
-            if (this.exportModalState === 'confirm' || this.exportModalState === 'done') {
-              this.exportModalOpen = false;
-              if (this.editorActive && this.isBatch()) this.scheduleBatchPreload(260);
-            }
-          }
+          onClose: () => { this.closeBatchExportModal(); }
         })
       }
       if (this.saveHelpOpen) {
